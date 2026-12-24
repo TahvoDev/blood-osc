@@ -21,8 +21,21 @@ pub fn matches(pattern: str, path: str) -> bool {
     match_bytes(pattern, path)
 }
 
-priv fn match_bytes(p: [u8], s: [u8]) -> bool {
-    let active: Vec<bool> = [true]
+priv fn match_bytes(pattern: [u8], path: [u8]) -> bool {
+    // Literal addresses need no state table. For patterns, only track the suffix.
+    let prefix: u64 = 0
+    while prefix < pattern.len() {
+        let c = pattern[prefix]
+        if c == '*' || c == '?' || c == '[' || c == '{' { break }
+        if c == '/' && prefix + 1 < pattern.len() && pattern[prefix + 1] == '/' { break }
+        if prefix >= path.len() || path[prefix] != c { return false }
+        prefix += 1
+    }
+    if prefix == pattern.len() { return prefix == path.len() }
+    let p = pattern[prefix..]
+    let s = path[prefix..]
+    let active = Vec.with_capacity<bool>(s.len() + 1)
+    active.push(true)
     for _ in 0..s.len() { active.push(false) }
     let i: u64 = 0
     while i < p.len() {
@@ -34,8 +47,18 @@ priv fn match_bytes(p: [u8], s: [u8]) -> bool {
             }
             continue
         }
-        let deep = token == '/' && i < p.len() && p[i] == '/'
-        if deep { i += 1 }
+        if token == '/' && i < p.len() && p[i] == '/' {
+            i += 1
+            let scanning = false
+            let previous = active[0]
+            active[0] = false
+            for j in 0..s.len() {
+                scanning = scanning || (previous && s[j] == '/')
+                previous = active[j + 1]
+                active[j + 1] = scanning && s[j] == '/'
+            }
+            continue
+        }
         let start = i
         if token == '[' || token == '{' {
             let close: u8 = if token == '[' { ']' } else { '}' }
@@ -43,32 +66,31 @@ priv fn match_bytes(p: [u8], s: [u8]) -> bool {
             if i == p.len() || i == start { return false }
             i += 1
         }
-        let next: Vec<bool> = []
-        for _ in 0..=s.len() { next.push(false) }
-        let scanning = false
-        for j in 0..s.len() {
-            if deep {
-                scanning = scanning || (active[j] && s[j] == '/')
-                next[j + 1] = scanning && s[j] == '/'
-            } else if active[j] {
+        // All remaining tokens consume at least one byte. Walk backwards so
+        // newly reached offsets cannot be consumed again by this token.
+        let j = s.len()
+        active[j] = false
+        while j > 0 {
+            j -= 1
+            if active[j] {
+                active[j] = false
                 match token {
-                    '?' => next[j + 1] = s[j] != '/',
-                    '[' => next[j + 1] = s[j] != '/' && in_class(p[start..i - 1], s[j]),
+                    '?' => active[j + 1] = s[j] != '/',
+                    '[' => active[j + 1] = s[j] != '/' && in_class(p[start..i - 1], s[j]),
                     '{' => {
                         let k = start
                         while k < i - 1 {
                             let end = p.find_byte(k, i - 1, ',')
                             if end > k && s[j..].starts_with(p[k..end]) {
-                                next[j + end - k] = true
+                                active[j + end - k] = true
                             }
                             k = end + 1
                         }
                     },
-                    _ => next[j + 1] = token == s[j],
+                    _ => active[j + 1] = token == s[j],
                 }
             }
         }
-        active = move next
     }
     active[s.len()]
 }

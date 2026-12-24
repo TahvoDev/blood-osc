@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 260" role="img" aria-labelledby="title desc">
   <title id="title">OSC codec round trips per second</title>
-  <desc id="desc">Median of six single-core runs. oscpack 12.45 million, liblo 3.79 million, blood-osc 2.76 million.</desc>
+  <desc id="desc">Median of six single-core runs. oscpack 12.06 million, liblo 3.74 million, blood-osc 3.40 million.</desc>
   <rect width="900" height="260" rx="14" fill="#101114"/>
   <g font-family="system-ui,sans-serif" fill="#f8f5ee">
     <text x="32" y="42" font-size="23" font-weight="650">Encode + decode</text>
@@ -12,14 +12,14 @@
       <text x="32" y="209" font-weight="700">blood-osc</text>
     </g>
     <g fill="#a5aebd">
-      <rect x="194" y="77" width="523" height="29" rx="4"/>
-      <rect x="194" y="132" width="159" height="29" rx="4"/>
-      <rect x="194" y="187" width="116" height="29" rx="4" fill="#ff5947"/>
+      <rect x="194" y="77" width="506" height="29" rx="4"/>
+      <rect x="194" y="132" width="157" height="29" rx="4"/>
+      <rect x="194" y="187" width="143" height="29" rx="4" fill="#ff5947"/>
     </g>
     <g font-family="monospace" font-size="20" font-weight="bold" text-anchor="end">
-      <text x="866" y="99">12.45</text>
-      <text x="866" y="154">3.79</text>
-      <text x="866" y="209" fill="#ff7869">2.76</text>
+      <text x="866" y="99">12.06</text>
+      <text x="866" y="154">3.74</text>
+      <text x="866" y="209" fill="#ff7869">3.40</text>
     </g>
   </g>
 </svg>

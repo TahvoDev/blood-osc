@@ -1,6 +1,6 @@
 # Verification on Linux x86-64
 
-These measurements apply to the checkout with the bundle depth and WebSocket expansion fixes. The machine had an Intel Core i5-8400 and ran Blood 0.0.21 with Clang 18.0.3. Run the commands from the repository root, one at a time. The network probes build temporary consumers and use ephemeral loopback ports.
+Except for the refreshed codec benchmark below, these measurements apply to the checkout with the bundle depth and WebSocket expansion fixes. The machine had an Intel Core i5-8400 and ran Blood 0.0.21 with Clang 18.0.3. Run the commands from the repository root, one at a time. The network probes build temporary consumers and use ephemeral loopback ports.
 
 ## Codec properties
 
@@ -64,10 +64,10 @@ Install liblo 0.32 with its pkg-config metadata, G++ and the [oscpack source tre
 taskset -c 4 python tests/bench.py /path/to/oscpack
 ```
 
-The [driver](../tests/bench.py) runs one warmup and six timed processes per implementation, rotating their order. Each builds, serializes, parses and checks one million 32-byte messages with address `/mix`, an increasing int32, float32 0.5 and string `gain`. The decoded integers must sum to 499,999,500,000. Rates include process startup. Blood uses release mode, liblo was built with GCC -O2 and the C++ driver and oscpack with G++ 16.2.1 -O3. The APIs differ in validation, allocation and ownership. This workload does not measure bundle parsing, UDP capacity or application latency.
+The [driver](../tests/bench.py) runs one warmup and six timed processes per implementation, rotating their order. Each builds, serializes, parses and checks one million 32-byte messages with address `/mix`, an increasing int32, float32 0.5 and string `gain`. The decoded integers must sum to 499,999,500,000. Rates include process startup. The optimized blood-osc checkout uses Blood 0.0.21 in release mode with Clang 22.0.0 (ROCm), liblo was built with GCC -O2 and the C++ driver and oscpack with G++ 16.2.1 -O3. The APIs differ in validation, allocation and ownership. This workload does not measure bundle parsing, UDP capacity or application latency.
 
 | Implementation | Six measured round trips/s | Median |
 | --- | --- | ---: |
-| blood-osc | 2762977, 2763153, 2738297, 2762219, 2764436, 2762009 | 2,762,598 |
-| liblo | 3776004, 3784498, 3787403, 3786828, 3789251, 3791357 | 3,787,116 |
-| oscpack | 12625554, 12445180, 12417581, 12434161, 12459470, 12473268 | 12,452,325 |
+| blood-osc | 3400787, 3398208, 3386597, 3397452, 3341464, 3398677 | 3,397,830 |
+| liblo | 3775499, 3711621, 3709981, 3765533, 3776563, 3556651 | 3,738,577 |
+| oscpack | 12136852, 11981096, 11941155, 12183320, 11976472, 12134405 | 12,057,750.5 |

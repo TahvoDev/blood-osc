@@ -44,6 +44,20 @@ test "patterns" {
     assert !matches("/[!a]", "/a")
 }
 
+test "literal prefixes and overlapping pattern matches" {
+    assert matches("/mix/gain", "/mix/gain")
+    assert !matches("/mix/gain", "/mix")
+    assert !matches("/mix", "/mix/gain")
+    assert !matches("/bad path", "/bad path")
+    assert matches("/mix*", "/mix")
+    assert !matches("/mix?", "/mix")
+    assert matches("/mix*{a,ab}b", "/mixaaab")
+    assert matches("/mix*{a,ab}b", "/mixaaabb")
+    assert !matches("/mix{a,ab}", "/mixabab")
+    assert matches("/mix*//[1-3]//gain", "/mixA/sub/2/fx/gain")
+    assert !matches("/mix*//gain", "/mixagain")
+}
+
 test "query tree and attributes" {
     let tree = Tree.new("Studio", 9000)
     tree.add("/mix/gain", "f", 3)?

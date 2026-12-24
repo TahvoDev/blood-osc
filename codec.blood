@@ -18,115 +18,99 @@ priv fn pad(mut out: std.bytes.Bytes) {
     while out.len() % 4 != 0 { out.push_byte(0) }
 }
 
-priv fn put_text(mut out: std.bytes.Bytes, s: str) fails { std.Malformed } {
-    if s.contains("\0") { fail std.Malformed { at: out.len() } }
-    out.push_str(s)
-    out.push_byte(0)
-    pad(mut out)
+priv fn put_tags(mut out: std.bytes.Bytes, args: Vec<Arg>, depth: u64, start: u64) fails { std.Malformed } {
+    if depth > 32 { fail std.Malformed { at: out.len() - start } }
+    for arg in args {
+        let tag: u8 = match arg {
+            .Int(_) => 'i',
+            .Float(_) => 'f',
+            .Text(_) => 's',
+            .Blob(_) => 'b',
+            .Long(_) => 'h',
+            .Double(_) => 'd',
+            .Time(_) => 't',
+            .Char(_) => 'c',
+            .Color(_) => 'r',
+            .Midi(_) => 'm',
+            .Symbol(_) => 'S',
+            .True => 'T',
+            .False => 'F',
+            .Nil => 'N',
+            .Impulse => 'I',
+            .Array(items) => {
+                out.push_byte('[')
+                put_tags(mut out, items, depth + 1, start)?
+                ']'
+            },
+        }
+        out.push_byte(tag)
+    }
 }
 
-priv fn put_args(mut tags: std.bytes.Bytes, mut data: std.bytes.Bytes, args: Vec<Arg>, depth: u64) fails { std.Malformed } {
-    if depth > 32 { fail std.Malformed { at: tags.len() } }
+// The tag pass has already bounded array depth. Keep error offsets relative
+// to the message payload even when writing inside a bundle.
+priv fn put_data(mut out: std.bytes.Bytes, args: Vec<Arg>, start: u64) fails { std.Malformed } {
     for arg in args {
         match arg {
-            .Int(x) => {
-                tags.push_byte('i')
-                data.push_u32_be(x.to_u32())
-            },
-            .Float(x) => {
-                tags.push_byte('f')
-                data.push_u32_be(x.to_bits())
-            },
-            .Text(x) => {
-                tags.push_byte('s')
-                put_text(mut data, x)?
+            .Int(x) => out.push_u32_be(x.to_u32()),
+            .Float(x) => out.push_u32_be(x.to_bits()),
+            .Text(x) | .Symbol(x) => {
+                if std.bytes.find_byte(x, 0, x.len(), 0) != x.len() { fail std.Malformed { at: out.len() - start } }
+                out.push_str(x)
+                out.push_byte(0)
+                pad(mut out)
             },
             .Blob(x) => {
-                tags.push_byte('b')
-                if x.len() > 2147483647 { fail std.Malformed { at: data.len() } }
-                data.push_u32_be(x.len().to_u32())
-                data.push_bytes(x)
-                pad(mut data)
+                if x.len() > 2147483647 { fail std.Malformed { at: out.len() - start } }
+                out.push_u32_be(x.len().to_u32())
+                out.push_bytes(x)
+                pad(mut out)
             },
-            .Long(x) => {
-                tags.push_byte('h')
-                data.push_u64_be(x.to_u64())
-            },
-            .Double(x) => {
-                tags.push_byte('d')
-                data.push_u64_be(x.to_bits())
-            },
-            .Time(x) => {
-                tags.push_byte('t')
-                data.push_u64_be(x)
-            },
-            .Char(x) => {
-                tags.push_byte('c')
-                data.push_u32_be(x)
-            },
-            .Color(x) => {
-                tags.push_byte('r')
-                data.push_u32_be(x)
-            },
-            .Midi(x) => {
-                tags.push_byte('m')
-                data.push_u32_be(x)
-            },
-            .Symbol(x) => {
-                tags.push_byte('S')
-                put_text(mut data, x)?
-            },
-            .True => {
-                tags.push_byte('T')
-            },
-            .False => {
-                tags.push_byte('F')
-            },
-            .Nil => {
-                tags.push_byte('N')
-            },
-            .Impulse => {
-                tags.push_byte('I')
-            },
-            .Array(items) => {
-                tags.push_byte('[')
-                put_args(mut tags, mut data, items, depth + 1)?
-                tags.push_byte(']')
-            },
+            .Long(x) => out.push_u64_be(x.to_u64()),
+            .Double(x) => out.push_u64_be(x.to_bits()),
+            .Time(x) => out.push_u64_be(x),
+            .Char(x) | .Color(x) | .Midi(x) => out.push_u32_be(x),
+            .True | .False | .Nil | .Impulse => (),
+            .Array(items) => put_data(mut out, items, start)?,
         }
     }
 }
 
 pub fn encode(packet: Packet) -> Vec<u8> fails { std.Malformed } {
-    pack(packet, 0)?
+    let out = std.bytes.Bytes.with_capacity(32)
+    pack(mut out, packet, 0)?
+    out.into_vec()
 }
 
-priv fn pack(packet: Packet, depth: u64) -> Vec<u8> fails { std.Malformed } {
-    let out = std.bytes.Bytes.new()
+priv fn pack(mut out: std.bytes.Bytes, packet: Packet, depth: u64) fails { std.Malformed } {
+    let start = out.len()
     match packet {
         .Message(path, args) => {
             if !valid_address(path) { fail std.Malformed { at: 0 } }
-            put_text(mut out, path)?
-            let data = std.bytes.Bytes.new()
-            out.push_byte(',')
-            put_args(mut out, mut data, args, 0)?
+            out.push_str(path)
             out.push_byte(0)
             pad(mut out)
-            out.push_bytes(data)
+            out.push_byte(',')
+            put_tags(mut out, args, 0, start)?
+            out.push_byte(0)
+            pad(mut out)
+            let payload = out.len()
+            put_data(mut out, args, payload)?
         },
         .Bundle(time, packets) => {
             if depth >= 32 { fail std.Malformed { at: 0 } }
             out.push_str("#bundle\0")
             out.push_u64_be(time)
             for child in packets {
-                let wire = pack(child, depth + 1)?
-                if wire.len() > 2147483647 { fail std.Malformed { at: out.len() } }
-                out.push_u32_be(wire.len().to_u32())
-                out.push_bytes(wire)
+                let size_at = out.len()
+                out.push_u32_be(0)
+                pack(mut out, child, depth + 1)?
+                let size = out.len() - size_at - 4
+                if size > 2147483647 { fail std.Malformed { at: size_at - start } }
+                out.put_u32_be(size_at, size.to_u32())
             }
         },
     }
-    out.into_vec()
 }
 
 priv fn padding(data: [u8], mut at: u64) fails { std.Malformed } {
@@ -136,20 +120,28 @@ priv fn padding(data: [u8], mut at: u64) fails { std.Malformed } {
     }
 }
 
-priv fn read_text(data: [u8], mut at: u64) -> str fails { std.Malformed } {
+priv fn read_field(data: [u8], mut at: u64) -> [u8] fails { std.Malformed } {
     let start = at
     let end = data.find_byte(at, data.len(), 0)
     if end == data.len() { fail std.Malformed { at } }
     at = end + 1
     padding(data, mut at)?
-    std.text.from_utf8_slice(data[start..end])?
+    data[start..end]
 }
 
-priv fn read_args(data: [u8], mut at: u64, tags: str, mut index: u64, depth: u64) -> Vec<Arg> fails { std.Malformed } {
+priv fn read_text(data: [u8], mut at: u64) -> str fails { std.Malformed } {
+    std.text.from_utf8_slice(read_field(data, mut at)?)?
+}
+
+priv fn read_args(data: [u8], mut at: u64, tags: [u8], mut index: u64, depth: u64) -> Vec<Arg> fails { std.Malformed } {
     if depth > 32 { fail std.Malformed { at } }
-    let args: Vec<Arg> = []
+    // Only reserve for short top-level lists. Long or nested tag streams
+    // may describe few arguments or fail before the first value.
+    let args: Vec<Arg> = if depth == 0 && tags.len() <= 17 {
+        Vec.with_capacity<Arg>(tags.len() - 1)
+    } else { [] }
     while index < tags.len() {
-        let tag = tags.byte(index)
+        let tag = tags[index]
         index += 1
         let pos = at
         let width: u64 = match tag {
@@ -227,7 +219,8 @@ priv fn unpack(data: [u8], depth: u64, mut remaining: u64) -> Packet fails { std
         return .Bundle(time, move children)
     }
     if !valid_address(path) { fail std.Malformed { at: 0 } }
-    let tags = read_text(data, mut at)?
+    let tags = read_field(data, mut at)?
+    std.bytes.validate_utf8(tags)?
     if !tags.starts_with(",") || tags.len() - 1 > remaining { fail std.Malformed { at } }
     remaining -= tags.len() - 1
     let index: u64 = 1
