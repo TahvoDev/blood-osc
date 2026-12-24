@@ -1,17 +1,17 @@
-"""Compare complete OSC message round trips with liblo and oscpack."""
+"""Compare complete OSC message round trips using the libraries' public APIs."""
 from pathlib import Path
 from statistics import median
 from subprocess import check_output, run
 from tempfile import TemporaryDirectory
 from time import perf_counter
+import argparse
 import shlex
 import shutil
-import sys
 
 from local_probe import prepare_workspace
 
 
-def main(oscpack):
+def main(oscpack, extended):
     sources = Path(__file__).with_suffix("").resolve()
     with TemporaryDirectory() as temp:
         root = Path(temp)
@@ -26,9 +26,16 @@ def main(oscpack):
              *shlex.split(flags), "-o", root / "native"], check=True)
         commands = {"blood-osc": ["./blood-osc"], "liblo": ["./native", "liblo"],
                     "oscpack": ["./native", "oscpack"]}
+        if extended:
+            run(["cargo", "build", "--release", "--locked", "--target-dir", root],
+                cwd=sources / "rust", check=True)
+            run(["go", "build", "-mod=readonly", "-o", root / "go-osc", "."],
+                cwd=sources / "go", check=True)
+            commands["rosc"] = ["./release/bench-rosc"]
+            commands["go-osc"] = ["./go-osc"]
         samples = {name: [] for name in commands}
         order = list(commands)
-        for trial in range(7):
+        for trial in range(1 + 2 * len(order)):
             for name in order:
                 start = perf_counter()
                 result = check_output(commands[name], cwd=root, timeout=60)
@@ -43,4 +50,8 @@ def main(oscpack):
 
 
 if __name__ == "__main__":
-    main(Path(sys.argv[1]).resolve())
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("oscpack", type=Path)
+    parser.add_argument("--extended", action="store_true", help="include rosc and go-osc")
+    args = parser.parse_args()
+    main(args.oscpack.resolve(), args.extended)

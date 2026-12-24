@@ -1,0 +1,12 @@
+[package]
+name = "bench-rosc"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "bench-rosc"
+path = "main.rs"
+
+[dependencies]
+rosc = "=0.11.4"

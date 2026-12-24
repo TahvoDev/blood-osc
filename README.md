@@ -159,9 +159,15 @@ When a value changes, update the tree and call `ws.publish(peer, tree, "/mix/gai
 
 ## Performance
 
-![Codec throughput for a mixed OSC message](docs/throughput.svg)
+Every driver builds the same 32-byte `/mix` message, encodes it, decodes it and checks the address and arguments. **blood-osc handled 5.04 million round trips per second** on one logical CPU. No packets crossed the network.
 
-Single-core encoding, decoding and value checks for `/mix` with an integer, float and string. Blood builds owned packets, liblo allocates messages and oscpack uses a stack buffer and views. These numbers exclude networking. See the [test results and reproduction steps](docs/verification.md) for UDP latency, loss, memory and parser coverage.
+![Million round trips per second, median of ten runs. oscpack 12.08, blood-osc 5.04, liblo 3.77, rosc 2.46 and go-osc 0.65.](docs/throughput.svg)
+
+**Can you reuse the input buffer immediately?** With blood-osc, yes. The decoded packet owns its address and arguments. Rust’s rosc and Go’s go-osc also return independent messages. liblo allocates the arguments, but this driver reads the address from the wire buffer.
+
+oscpack was fastest here. It writes into a stack buffer and reads the address and string directly from it. That works well for immediate processing. To keep those values, you’d need to keep the buffer or copy them. This test does neither. It measures each API as used, so it can’t tell us how much of the gap comes from ownership or validation.
+
+See the [drivers, raw results and reproduction steps](docs/verification.md#codec-throughput) or the separate [UDP measurements](docs/verification.md#sustained-udp-echo).
 
 ## Verification
 
@@ -185,7 +191,7 @@ The [fixture test](tests/interop.py) rebuilds a nested packet with python-osc, c
 
 CI also runs the [discovery test](tests/discovery.py). This optional local test builds the local package, briefly advertises a test service via Avahi and uses loopback HTTP and WebSocket servers. With avahi-daemon running and avahi-publish-service installed, run `.venv/bin/python -m pip install websockets==17.4` followed by `.venv/bin/python tests/discovery.py`.
 
-For longer checks, `tests/run_fuzz.sh` runs the seeded parser fuzz suite (2,000,000 inputs per parser by default), and `python tests/campaign.py tests/expansion.blood.in` exercises the bounded WebSocket expansion path. See [docs/verification.md](docs/verification.md) for the recorded results, including sustained UDP stress and the liblo/oscpack codec comparison.
+For longer checks, `tests/run_fuzz.sh` runs the seeded parser fuzz suite (2,000,000 inputs per parser by default), and `python tests/campaign.py tests/expansion.blood.in` exercises the bounded WebSocket expansion path. See [docs/verification.md](docs/verification.md) for the recorded results, including sustained UDP stress and the five-library codec comparison.
 
 Protocol references include the [OSC 1.0 specification](https://opensoundcontrol.stanford.edu/spec-1_0.html), [OSC 1.1 paper and notes](https://opensoundcontrol.stanford.edu/spec-1_1.html) and [Vidvox OSCQuery proposal](https://github.com/Vidvox/OSCQueryProposal).
 

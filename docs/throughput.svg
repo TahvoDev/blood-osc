@@ -1,25 +1,45 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 260" role="img" aria-labelledby="title desc">
-  <title id="title">OSC codec round trips per second</title>
-  <desc id="desc">Median of six single-core runs. oscpack 12.05 million, blood-osc 5.04 million, liblo 3.78 million.</desc>
-  <rect width="900" height="260" rx="14" fill="#101114"/>
-  <g font-family="system-ui,sans-serif" fill="#f8f5ee">
-    <text x="32" y="42" font-size="23" font-weight="650">Encode + decode + check</text>
-    <text x="866" y="41" text-anchor="end" font-size="16" fill="#bcbfc6">Million round trips / second</text>
-    <path d="M194 64v162m210-162v162m210-162v162" stroke="#35363d"/>
-    <g font-size="20">
-      <text x="32" y="99">oscpack</text>
-      <text x="32" y="154" font-weight="700">blood-osc</text>
-      <text x="32" y="209">liblo</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 390" role="img" aria-labelledby="title desc">
+  <title id="title">OSC codec throughput in millions of round trips per second</title>
+  <desc id="desc">Median of ten runs on one logical CPU. oscpack 12.08, blood-osc 5.04, liblo 3.77, rosc 2.46, go-osc 0.65. oscpack reads views into the encoded buffer. Blood, rosc and go-osc return owned messages. liblo stores arguments separately from the address.</desc>
+  <rect width="920" height="390" rx="14" fill="#101318"/>
+  <g font-family="system-ui,sans-serif" fill="#f6f7fa">
+    <text x="28" y="42" font-size="25" font-weight="700">Build, encode, decode and check</text>
+    <text x="28" y="75" font-size="18" fill="#bdc6d3">32-byte /mix message · One logical CPU · Median of 10 runs · No network</text>
+    <g font-size="16" fill="#bdc6d3">
+      <text x="28" y="119">Library</text>
+      <text x="175" y="119">Million round trips per second</text>
+      <text x="660" y="119">Decoded data</text>
     </g>
-    <g fill="#a5aebd">
-      <rect x="194" y="77" width="506" height="29" rx="4"/>
-      <rect x="194" y="132" width="212" height="29" rx="4" fill="#ff5947"/>
-      <rect x="194" y="187" width="159" height="29" rx="4"/>
+    <path d="M28 132H892M175 143V370M303 143V370M431 143V370M559 143V370" stroke="#333b46"/>
+    <g transform="translate(0 163)" font-size="20">
+      <text x="28" y="7">oscpack</text>
+      <rect x="175" y="-12" width="386.45" height="24" rx="3" fill="#a8b6c9"/>
+      <text x="635" y="7" text-anchor="end" font-family="monospace">12.08</text>
+      <text x="660" y="7" font-size="18">Views into buffer</text>
     </g>
-    <g font-family="monospace" font-size="20" font-weight="bold" text-anchor="end">
-      <text x="866" y="99">12.05</text>
-      <text x="866" y="154" fill="#ff7869">5.04</text>
-      <text x="866" y="209">3.78</text>
+    <g transform="translate(0 210)" font-size="20" font-weight="700" fill="#ff8374">
+      <text x="28" y="7">blood-osc</text>
+      <rect x="175" y="-12" width="161.42" height="24" rx="3" fill="#ff6451"/>
+      <text x="635" y="7" text-anchor="end" font-family="monospace">5.04</text>
+      <text x="660" y="7" font-size="18">Owned packet</text>
+    </g>
+    <g transform="translate(0 257)" font-size="20">
+      <text x="28" y="7">liblo</text>
+      <rect x="175" y="-12" width="120.72" height="24" rx="3" fill="#a8b6c9"/>
+      <text x="635" y="7" text-anchor="end" font-family="monospace">3.77</text>
+      <text x="660" y="7" font-size="18">Owned args, path in buffer</text>
+    </g>
+    <g transform="translate(0 304)" font-size="20">
+      <text x="28" y="7">rosc</text>
+      <rect x="175" y="-12" width="78.74" height="24" rx="3" fill="#a8b6c9"/>
+      <text x="635" y="7" text-anchor="end" font-family="monospace">2.46</text>
+      <text x="660" y="7" font-size="18">Owned packet</text>
+    </g>
+    <g transform="translate(0 351)" font-size="20">
+      <text x="28" y="7">go-osc</text>
+      <rect x="175" y="-12" width="20.70" height="24" rx="3" fill="#a8b6c9"/>
+      <text x="635" y="7" text-anchor="end" font-family="monospace">0.65</text>
+      <text x="660" y="7" font-size="18">Owned message</text>
     </g>
   </g>
 </svg>

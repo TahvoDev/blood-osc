@@ -58,20 +58,42 @@ Times include Python scheduling and both UDP directions. A separate run of the o
 
 ## Codec throughput
 
-Install liblo 0.32 with its pkg-config metadata, G++ and the [oscpack source tree](https://github.com/rossbencina/oscpack/tree/3e7e3a102e316d75fe176885a6dd08f216f2eac0). Select an available logical CPU for the run.
+The [driver](../tests/bench.py) times one million in-memory round trips per process. Each iteration constructs `/mix` with an increasing int32, float32 `0.5` and string `gain`, encodes it, decodes it and checks the address, argument types, count, float and string. The driver rejects any process whose decoded integers do not sum to 499,999,500,000. The 32 bytes comprise 8 each for the padded address, type tags, two numbers together and padded string.
+
+### What each driver does
+
+| Driver | Where the decoded values live |
+| --- | --- |
+| [oscpack](../tests/bench/native.cpp) | Writes to a 128-byte stack buffer. The address and string point into that buffer. |
+| [blood-osc](../tests/bench/main.blood.in) | Returns an owned packet. The [decoder](../codec.blood) checks the address, UTF-8 text, zero padding, argument budget and end of input. |
+| [liblo](../tests/bench/native.cpp) | Allocates input and decoded messages and a wire buffer. The driver reads the address from the buffer and arguments from the decoded message. |
+| [rosc](../tests/bench/rust/main.rs) | Builds an owned packet with Rust strings and a vector of arguments. `decode_udp` parses bytes in memory and returns another owned packet. |
+| [go-osc](../tests/bench/go/main.go) | Returns an independent message. The timed loop includes converting the encoded byte slice to the string required by `ParsePacket`. |
+
+The drivers consume the values immediately. None retains messages across iterations. Ownership, validation, compiler optimizations, runtime and allocation strategies all vary together. These results cannot isolate any one cost or predict performance on bundles, malformed input or network traffic.
+
+### Reproduce the comparison
+
+Install Blood, Clang, liblo 0.32 with pkg-config metadata, G++ and the [oscpack source tree](https://github.com/rossbencina/oscpack/tree/3e7e3a102e316d75fe176885a6dd08f216f2eac0). The extended run also needs Cargo, Rust and Go. Select an available logical CPU.
 
 ```sh
-taskset -c 4 python tests/bench.py /path/to/oscpack
+taskset -c 4 python tests/bench.py /path/to/oscpack --extended
 ```
 
-The [driver](../tests/bench.py) runs one warmup and six timed processes per implementation, rotating their order. Each builds, serializes, parses and checks one million 32-byte messages with address `/mix`, an increasing int32, float32 0.5 and string `gain`. The decoded integers must sum to 499,999,500,000. Rates include process startup. The optimized blood-osc checkout uses Blood 0.0.21 in release mode with Clang 22.0.0 (ROCm), liblo was built with GCC -O2 and the C++ driver and oscpack with G++ 16.2.1 -O3. The APIs differ in validation, allocation and ownership. This workload does not measure bundle parsing, UDP capacity or application latency.
+The chart uses blood-osc [9479fd8](https://github.com/TahvoDev/blood-osc/commit/9479fd82c509fb546180e4260afb8ce1a2ced8a2) on an Intel Core i5-8400 running Linux x86-64. Builds used Blood 0.0.21 in release mode with Clang 22.0.0 (ROCm), GCC `-O2` for liblo, G++ 16.2.1 `-O3` for the C++ driver and oscpack, Rust 1.100.0 in release mode for [rosc 0.11.4](https://docs.rs/rosc/0.11.4/rosc/) and Go 1.27.3 for [go-osc cec5a8a](https://github.com/hypebeast/go-osc/tree/cec5a8a1e5f5e7ad4d40df8f5a5e36148e8ac128).
 
-| Implementation | Six measured round trips/s | Median |
-| --- | --- | ---: |
-| blood-osc | 5039998, 5042036, 5043639, 5040492, 5031211, 5035183 | 5,040,245 |
-| liblo | 3777082, 3776566, 3775397, 3772033, 3686730, 3775607 | 3,775,502 |
-| oscpack | 11920423, 11935219, 12144353, 11963736, 12133383, 12170759 | 12,048,559.5 |
+Each library gets one discarded warmup followed by two full rotations through all starting positions. This gives ten samples per library with `--extended` or six for the original three libraries without it. Rates include process startup and shutdown. Builds are outside the timer.
+
+| Library | Median round trips/s | Ten runs in order (round trips/s) |
+| --- | ---: | --- |
+| oscpack | 12,076,541 | 12159959, 12149848, 12029532, 12025838, 12130534, 12057307, 12057633, 12095449, 12166608, 12011023 |
+| blood-osc | 5,044,325 | 5042596, 5039180, 5043952, 5046888, 5044698, 5049396, 5047617, 5043000, 5047189, 5043708 |
+| liblo | 3,772,483 | 3776263, 3727367, 3776389, 3724408, 3726874, 3777344, 3773616, 3777337, 3771350, 3718807 |
+| rosc | 2,460,623 | 2460691, 2460555, 2461055, 2462560, 2461888, 2461221, 2439416, 2436500, 2453840, 2460137 |
+| go-osc | 646,763 | 635931, 635643, 640576, 648321, 650003, 640739, 649992, 648308, 645218, 648409 |
+
+### Earlier blood-osc profiling
 
 The timed loop includes checking the decoded arguments. Compared with [the previous version](https://github.com/TahvoDev/blood-osc/commit/eccfca588d3f78757aca25b7914f0b97416901cc), Blood's allocation profiler reported three allocations per iteration, down from seven. Direct comparisons of scalar `Arg` values eliminated four allocations in those checks.
 
-To isolate the codec changes, a separate run matched the decoded `Float` and `Text` variants and compared their contents directly in both versions. Median time for one million iterations fell from 214.3 ms to 187.5 ms over six interleaved runs, a 14% throughput gain. The chart uses the unchanged driver above.
+To isolate the codec changes, a separate run matched the decoded `Float` and `Text` variants and compared their contents directly in both versions. Median time for one million iterations fell from 214.3 ms to 187.5 ms over six interleaved runs, a 14% throughput gain. The chart uses the original scalar comparisons.
