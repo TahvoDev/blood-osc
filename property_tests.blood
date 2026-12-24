@@ -1,0 +1,431 @@
+namespace osc
+
+priv const PROP_TRIALS: u64 = 100000
+priv const PROP_SEED: u64 = 0x5eed0c5c0dec0de1
+priv const PROP_DEEP_STRIDE: u64 = 1000
+
+priv struct PropStats {
+    trials: u64,
+    packets: u64,
+    messages: u64,
+    bundles: u64,
+    args: u64,
+    arrays: u64,
+    max_array_depth: u64,
+    max_bundle_depth: u64,
+    depth32_packets: u64,
+    unusual_f32: u64,
+    unusual_f64: u64,
+    tag_counts: Vec<u64>,
+}
+
+priv fn PropStats.new() -> PropStats {
+    let tags: Vec<u64> = []
+    for _ in 0..16 { tags.push(0) }
+    PropStats {
+        trials: 0,
+        packets: 0,
+        messages: 0,
+        bundles: 0,
+        args: 0,
+        arrays: 0,
+        max_array_depth: 0,
+        max_bundle_depth: 0,
+        depth32_packets: 0,
+        unusual_f32: 0,
+        unusual_f64: 0,
+        tag_counts: move tags,
+    }
+}
+
+priv fn unusual_f32_bits(bits: u32) -> bool {
+    let exp = bits & 0x7f800000
+    exp == 0 || exp == 0x7f800000
+}
+
+priv fn unusual_f64_bits(bits: u64) -> bool {
+    let exp = bits & 0x7ff0000000000000
+    exp == 0 || exp == 0x7ff0000000000000
+}
+
+// Canonical unusual f32 bit patterns: signed zeros, subnormals, infinities,
+// quiet/signaling NaNs and NaN payloads.
+priv fn edge_f32_bits(i: u64) -> u32 {
+    match i {
+        0 => 0x00000000,
+        1 => 0x80000000,
+        2 => 0x00000001,
+        3 => 0x007fffff,
+        4 => 0x00800000,
+        5 => 0x7f7fffff,
+        6 => 0x7f800000,
+        7 => 0xff800000,
+        8 => 0x7fc00000,
+        9 => 0x7f800001,
+        10 => 0xffc00123,
+        11 => 0x7fa5a5a5,
+        _ => 0xffffffff,
+    }
+}
+
+priv fn edge_f32_count() -> u64 { 13 }
+
+// Canonical unusual f64 bit patterns.
+priv fn edge_f64_bits(i: u64) -> u64 {
+    match i {
+        0 => 0x0000000000000000,
+        1 => 0x8000000000000000,
+        2 => 0x0000000000000001,
+        3 => 0x000fffffffffffff,
+        4 => 0x0010000000000000,
+        5 => 0x7fefffffffffffff,
+        6 => 0x7ff0000000000000,
+        7 => 0xfff0000000000000,
+        8 => 0x7ff8000000000000,
+        9 => 0x7ff0000000000001,
+        10 => 0xfff0000000000001,
+        11 => 0x7ff123456789abcd,
+        _ => 0xffffffffffffffff,
+    }
+}
+
+priv fn edge_f64_count() -> u64 { 13 }
+
+priv fn gen_path(mut rng: std.rand.Rng) -> str {
+    let path = "/"
+    let pieces = ["a", "b", "c", "m", "x", "0", "9", "_", "-", ".", "~", "?", "*", "é", "音"]
+    let segments = rng.below(4)
+    for s in 0..segments {
+        if s > 0 { path.push("/") }
+        let n = rng.below(7)
+        for _ in 0..n {
+            let pick = rng.below(pieces.len())
+            path.push(pieces[pick])
+        }
+    }
+    path
+}
+
+priv fn gen_text(mut rng: std.rand.Rng, max_pieces: u64) -> str {
+    let s = ""
+    let pieces = ["a", "Z", "0", " ", "_", "/", "é", "音", "😀", "\t", "\\", "\""]
+    let n = rng.below(max_pieces + 1)
+    for _ in 0..n {
+        let pick = rng.below(pieces.len())
+        s.push(pieces[pick])
+    }
+    s
+}
+
+priv fn gen_blob(mut rng: std.rand.Rng) -> Vec<u8> {
+    let blob: Vec<u8> = []
+    let n = rng.below(20)
+    for _ in 0..n {
+        blob.push(rng.below(256).to_u8())
+    }
+    move blob
+}
+
+priv fn gen_arg(mut rng: std.rand.Rng, mut stats: PropStats, array_depth: u64) -> Arg {
+    let raw_kind = rng.below(16)
+    let kind = if raw_kind == 15 && array_depth >= 32 { 0 } else { raw_kind }
+    stats.args += 1
+    stats.tag_counts[kind] += 1
+    match kind {
+        0 => Arg.Int(rng.next().to_u32().to_i32()),
+        1 => {
+            let bits = if rng.below(16) == 0 {
+                edge_f32_bits(rng.below(edge_f32_count()))
+            } else {
+                rng.next().to_u32()
+            }
+            if unusual_f32_bits(bits) { stats.unusual_f32 += 1 }
+            Arg.Float(std.f32.from_bits(bits))
+        },
+        2 => Arg.Text(gen_text(mut rng, 8)),
+        3 => Arg.Blob(gen_blob(mut rng)),
+        4 => Arg.True,
+        5 => Arg.False,
+        6 => Arg.Nil,
+        7 => Arg.Impulse,
+        8 => Arg.Time(rng.next()),
+        9 => Arg.Long(rng.next().to_i64()),
+        10 => {
+            let bits = if rng.below(16) == 0 {
+                edge_f64_bits(rng.below(edge_f64_count()))
+            } else {
+                rng.next()
+            }
+            if unusual_f64_bits(bits) { stats.unusual_f64 += 1 }
+            Arg.Double(std.f64.from_bits(bits))
+        },
+        11 => Arg.Char(rng.next().to_u32()),
+        12 => Arg.Color(rng.next().to_u32()),
+        13 => Arg.Midi(rng.next().to_u32()),
+        14 => Arg.Symbol(gen_text(mut rng, 6)),
+        _ => {
+            let depth = array_depth + 1
+            stats.arrays += 1
+            if depth > stats.max_array_depth {
+                stats.max_array_depth = depth
+            }
+            let items: Vec<Arg> = []
+            let n = rng.below(4)
+            for _ in 0..n {
+                let item = gen_arg(mut rng, mut stats, depth)
+                items.push(move item)
+            }
+            Arg.Array(move items)
+        },
+    }
+}
+
+priv fn gen_packet(mut rng: std.rand.Rng, mut stats: PropStats, depth: u64) -> Packet {
+    stats.packets += 1
+    if depth > stats.max_bundle_depth {
+        stats.max_bundle_depth = depth
+    }
+    let make_bundle = depth < 6 && rng.below(6) == 0
+    if make_bundle {
+        stats.bundles += 1
+        let children: Vec<Packet> = []
+        let n = rng.below(3)
+        for _ in 0..n {
+            let child = gen_packet(mut rng, mut stats, depth + 1)
+            children.push(move child)
+        }
+        Packet.Bundle(rng.next(), move children)
+    } else {
+        stats.messages += 1
+        let path = gen_path(mut rng)
+        let args: Vec<Arg> = []
+        let n = rng.below(6)
+        for _ in 0..n {
+            let arg = gen_arg(mut rng, mut stats, 0)
+            args.push(move arg)
+        }
+        Packet.Message(move path, move args)
+    }
+}
+
+priv fn nest_arrays(move leaf: Arg, levels: u64) -> Arg {
+    loop (cur: Arg = move leaf, i: u64 = 0) {
+        if i >= levels { break cur }
+        let items: Vec<Arg> = []
+        items.push(move cur)
+        continue(Arg.Array(move items), i + 1)
+    }
+}
+
+priv fn wrap_bundles(move packet: Packet, levels: u64) -> Packet {
+    loop (cur: Packet = move packet, i: u64 = 0) {
+        if i >= levels { break cur }
+        let children: Vec<Packet> = []
+        children.push(move cur)
+        continue(Packet.Bundle(rng_time(i), move children), i + 1)
+    }
+}
+
+priv fn rng_time(i: u64) -> u64 { 0x0102030405060708 + i }
+
+// One of the periodic full-depth valid packets: optionally 32 nested arrays in
+// a message, optionally wrapped in 32 bundles, so the packet leaf sits at pack
+// depth 32 while every array nesting is also 32.
+priv fn gen_deep_packet(mut rng: std.rand.Rng, mut stats: PropStats, with_arrays: bool, wrap_depth: u64) -> Packet {
+    stats.packets += 1
+    stats.messages += 1
+    if wrap_depth > stats.max_bundle_depth { stats.max_bundle_depth = wrap_depth }
+    let path = gen_path(mut rng)
+    let args: Vec<Arg> = []
+    if with_arrays {
+        let leaf = gen_arg(mut rng, mut stats, 32)
+        stats.arrays += 32
+        stats.args += 32
+        stats.tag_counts[15] += 32
+        stats.max_array_depth = 32
+        let nested = nest_arrays(move leaf, 32)
+        args.push(move nested)
+    } else {
+        let n = rng.below(4)
+        for _ in 0..n {
+            let arg = gen_arg(mut rng, mut stats, 0)
+            args.push(move arg)
+        }
+    }
+    let msg = Packet.Message(move path, move args)
+    if wrap_depth > 0 {
+        stats.bundles += wrap_depth
+        stats.packets += wrap_depth
+        wrap_bundles(move msg, wrap_depth)
+    } else {
+        msg
+    }
+}
+
+// Exact value equality including float bit patterns (NaN payloads, -0.0, subnormals).
+priv fn same_args(a: Vec<Arg>, b: Vec<Arg>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if !same_arg(a[i], b[i]) { return false }
+    }
+    true
+}
+
+priv fn same_arg(a: Arg, b: Arg) -> bool {
+    match a {
+        .Float(x) => match b { .Float(y) => x.to_bits() == y.to_bits(), _ => false },
+        .Double(x) => match b { .Double(y) => x.to_bits() == y.to_bits(), _ => false },
+        .Array(x) => match b { .Array(y) => same_args(x, y), _ => false },
+        _ => a == b,
+    }
+}
+
+priv fn same_packet(a: Packet, b: Packet) -> bool {
+    match a {
+        .Message(path_a, args_a) => match b {
+            .Message(path_b, args_b) => path_a == path_b && same_args(args_a, args_b),
+            _ => false,
+        },
+        .Bundle(time_a, kids_a) => match b {
+            .Bundle(time_b, kids_b) => {
+                if time_a != time_b || kids_a.len() != kids_b.len() { false }
+                else {
+                    let ok = true
+                    for i in 0..kids_a.len() {
+                        if ok && !same_packet(kids_a[i], kids_b[i]) { ok = false }
+                    }
+                    ok
+                }
+            },
+            _ => false,
+        },
+    }
+}
+
+priv fn check_roundtrip(packet: Packet) -> Vec<u8> fails { std.Malformed } {
+    let wire = encode(packet)?
+    if wire.len() % 4 != 0 { fail std.Malformed { at: wire.len() } }
+    let decoded = decode(wire)?
+    if !same_packet(packet, decoded) { fail std.Malformed { at: 1 } }
+    let again = encode(decoded)?
+    if wire != again { fail std.Malformed { at: 2 } }
+    wire
+}
+
+priv fn raw_empty_arrays(path: str, levels: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str(path)
+    out.push_byte(0)
+    while out.len() % 4 != 0 { out.push_byte(0) }
+    out.push_byte(',')
+    for _ in 0..levels { out.push_byte('[') }
+    for _ in 0..levels { out.push_byte(']') }
+    out.push_byte(0)
+    while out.len() % 4 != 0 { out.push_byte(0) }
+    out.into_vec()
+}
+
+priv fn wrap_wire_bundles(move child: Vec<u8>, levels: u64) -> Vec<u8> {
+    loop (cur: Vec<u8> = move child, i: u64 = 0) {
+        if i >= levels { break cur }
+        let out = std.bytes.Bytes.new()
+        out.push_str("#bundle")
+        out.push_byte(0)
+        out.push_u64_be(rng_time(i))
+        out.push_u32_be(cur.len().to_u32())
+        out.push_bytes(cur)
+        continue(out.into_vec(), i + 1)
+    }
+}
+
+test "property: seeded codec round-trip over 100k valid packets" {
+    let rng = std.rand.seeded(PROP_SEED)
+    let stats = PropStats.new()
+    for i in 0..PROP_TRIALS {
+        stats.trials += 1
+        let packet = if i % PROP_DEEP_STRIDE == 0 {
+            // 100 full-depth packets inside the 100k trial stream:
+            // alternate deep arrays, deep bundles, and both together.
+            let mode = (i / PROP_DEEP_STRIDE) % 3
+            stats.depth32_packets += 1
+            if mode == 0 {
+                gen_deep_packet(mut rng, mut stats, true, 0)
+            } else if mode == 1 {
+                gen_deep_packet(mut rng, mut stats, false, 32)
+            } else {
+                gen_deep_packet(mut rng, mut stats, true, 32)
+            }
+        } else {
+            gen_packet(mut rng, mut stats, 0)
+        }
+        let _ = check_roundtrip(packet) catch {
+            err => {
+                let _ = dbg("seed=$PROP_SEED trial=$i")
+                fail err
+            },
+        }
+    }
+    assert stats.trials == PROP_TRIALS
+    assert stats.packets >= PROP_TRIALS
+    assert stats.messages > 0
+    assert stats.bundles > 0
+    assert stats.args > PROP_TRIALS
+    assert stats.arrays > 0
+    assert stats.depth32_packets == 100
+    assert stats.max_array_depth >= 32
+    assert stats.max_bundle_depth >= 32
+    assert stats.unusual_f32 > 500
+    assert stats.unusual_f64 > 500
+    for i in 0..16 {
+        assert stats.tag_counts[i] > 0
+    }
+    let _ = dbg("property.summary trials=${stats.trials} packet_nodes=${stats.packets} messages=${stats.messages} bundles=${stats.bundles} args=${stats.args} arrays=${stats.arrays} max_array_depth=${stats.max_array_depth} max_pack_depth=${stats.max_bundle_depth} depth32_packets=${stats.depth32_packets} unusual_f32=${stats.unusual_f32} unusual_f64=${stats.unusual_f64}")
+}
+
+test "property: unusual float bits preserve values and wire" {
+    let f32_bits: Vec<u32> = []
+    for i in 0..edge_f32_count() { f32_bits.push(edge_f32_bits(i)) }
+    let f64_bits: Vec<u64> = []
+    for i in 0..edge_f64_count() { f64_bits.push(edge_f64_bits(i)) }
+    let args: Vec<Arg> = []
+    for bits in f32_bits {
+        args.push(Arg.Float(std.f32.from_bits(bits)))
+    }
+    for bits in f64_bits {
+        args.push(Arg.Double(std.f64.from_bits(bits)))
+    }
+    let packet = Packet.Message("/float-bits", move args)
+    let wire = check_roundtrip(packet)?
+    assert wire.len() % 4 == 0
+    let _ = dbg("property.float_bits f32_patterns=${edge_f32_count()} f64_patterns=${edge_f64_count()} wire_len=${wire.len()}")
+}
+
+test "property: depth 32 accepted and depth 33 rejected" {
+    let args32: Vec<Arg> = []
+    args32.push(nest_arrays(Arg.Int(-123456), 32))
+    let msg32 = Packet.Message("/array-depth", move args32)
+    let wire32 = check_roundtrip(msg32)?
+    assert (try encode(Packet.Message("/array-depth", [nest_arrays(Arg.Int(7), 33)]))).is_err()
+
+    let raw32 = raw_empty_arrays("/raw-depth", 32)
+    let decoded32 = decode(raw32)?
+    assert encode(decoded32)? == raw32
+    let raw33 = raw_empty_arrays("/raw-depth", 33)
+    assert (try decode(raw33)).is_err()
+
+    let seed_msg = Packet.Message("/bundle-depth", [Arg.True])
+    let seed_wire = encode(seed_msg)?
+    let b32 = wrap_bundles(move seed_msg, 32)
+    let bundle_wire32 = check_roundtrip(b32)?
+    let seed_msg2 = Packet.Message("/bundle-depth", [Arg.True])
+    let b33 = wrap_bundles(move seed_msg2, 33)
+    assert (try encode(b33)).is_err()
+
+    let raw_b32 = wrap_wire_bundles(seed_wire, 32)
+    let decoded_b32 = decode(raw_b32)?
+    assert encode(decoded_b32)? == raw_b32
+    let raw_b33 = wrap_wire_bundles(raw_b32, 1)
+    assert (try decode(raw_b33)).is_err()
+
+    let _ = dbg("property.depth depth32_accepted=true array32_wire=${wire32.len()} raw32_wire=${raw32.len()} bundle32_wire=${bundle_wire32.len()} depth33_rejected=4 array33_encode=rejected array33_decode=rejected bundle33_encode=rejected bundle33_decode=rejected")
+}

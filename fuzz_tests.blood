@@ -1,0 +1,594 @@
+namespace osc
+
+priv fn fz_ws_frame(masked: bool, fin: bool, op: u8, payload: [u8], key: [u8; 4]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let b0: u8 = (if fin { 128u8 } else { 0u8 }) | op
+    out.push_byte(b0)
+    let flag: u8 = if masked { 128u8 } else { 0u8 }
+    let n = payload.len()
+    if n < 126 {
+        out.push_byte(flag | n.to_u8())
+    } else if n <= 65535 {
+        out.push_byte(flag | 126u8)
+        out.push_u16_be(n.to_u16())
+    } else {
+        out.push_byte(flag | 127u8)
+        out.push_u64_be(n)
+    }
+    if masked {
+        out.push_bytes(key)
+        for i in 0..n { out.push_byte(payload[i] ^ key[i % 4]) }
+    } else {
+        out.push_bytes(payload)
+    }
+    out.into_vec()
+}
+
+priv fn fz_ws_corpus(masked: bool, osc_wire: [u8]) -> Vec<Vec<u8>> {
+    let corpus: Vec<Vec<u8>> = []
+    let key: [u8; 4] = [0x37, 0xfa, 0x21, 0x3d]
+    let key2: [u8; 4] = [0x11, 0x22, 0x33, 0x44]
+    corpus.push(fz_ws_frame(masked, true, 1u8, b"hello", key))
+    corpus.push(fz_ws_frame(masked, true, 1u8, b"", key))
+    corpus.push(fz_ws_frame(masked, true, 2u8, osc_wire, key))
+    corpus.push(fz_ws_frame(masked, true, 8u8, [0x03u8, 0xe8u8, 98u8, 121u8, 101u8], key))
+    corpus.push(fz_ws_frame(masked, true, 9u8, b"hi", key))
+    corpus.push(fz_ws_frame(masked, true, 10u8, b"", key))
+    let frag = std.bytes.Bytes.new()
+    frag.push_bytes(fz_ws_frame(masked, false, 1u8, b"hel", key))
+    frag.push_bytes(fz_ws_frame(masked, true, 0u8, b"lo", key2))
+    corpus.push(frag.into_vec())
+    let text200 = std.bytes.Bytes.new()
+    for _ in 0..200 { text200.push_byte(97u8) }
+    corpus.push(fz_ws_frame(masked, true, 1u8, text200.view_of(), key))
+    corpus
+}
+
+priv fn fz_random_text(mut rng: std.rand.Rng, max_len: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    let charset = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_/{}[],: .-"
+    let n = rng.below(max_len + 1)
+    for _ in 0..n { b.push_byte(charset.byte(rng.below(charset.len()))) }
+    b.to_str() ?? "x"
+}
+
+priv fn fz_ws_outcome(mut ws: WebSocket, fd: std.os.Fd) -> u64 needs { std.sys.Net, std.sys.Random } {
+    let status: u64 = try {
+        let ev = ws.receive(fd)?
+        match ev {
+            .Text(_) => 1u64,
+            .Osc(_) => 2u64,
+            .Closed => 3u64,
+        }
+    } catch {
+        std.Malformed { .. } => 4u64,
+        std.sys.IoError { .. } => 5u64,
+    }
+    status
+}
+
+priv fn fz_ws_check_text(mut ws: WebSocket, fd: std.os.Fd, expected: str) -> bool needs { std.sys.Net, std.sys.Random } {
+    let status: u64 = try {
+        let ev = ws.receive(fd)?
+        match ev {
+            .Text(got) => if got == expected { 1u64 } else { 0u64 },
+            _ => 0u64,
+        }
+    } catch {
+        std.Malformed { .. } => 2u64,
+        std.sys.IoError { .. } => 3u64,
+    }
+    status == 1u64
+}
+
+priv fn fz_ws_check_osc(mut ws: WebSocket, fd: std.os.Fd, expected: [u8]) -> bool needs { std.sys.Net, std.sys.Random } {
+    let status: u64 = try {
+        let ev = ws.receive(fd)?
+        match ev {
+            .Osc(packet) => {
+                let re = encode(packet)?
+                if std.bytes.eq(re, expected) { 1u64 } else { 0u64 }
+            },
+            _ => 0u64,
+        }
+    } catch {
+        std.Malformed { .. } => 2u64,
+        std.sys.IoError { .. } => 3u64,
+    }
+    status == 1u64
+}
+
+test "fuzz websocket parser seeded" {
+    provide { std.sys.Host } {
+        let n = fz_env_u64("WS_FUZZ_N", FZ_DEFAULT_N)
+        let seed = fz_env_u64("WS_FUZZ_SEED", 0x9e3779b97f4a7c15u64)
+        let rng = std.rand.seeded(seed)
+        let timer = std.time.Timer.start()
+
+        let osc_wire = encode(Packet.Message("/a", [Arg.Int(2)]))?
+        let osc_payloads: Vec<Vec<u8>> = []
+        osc_payloads.push(encode(Packet.Message("/a", [Arg.Int(2)]))?)
+        osc_payloads.push(encode(Packet.Message("/mix/gain", [Arg.Float(0.5), Arg.Text("ok")]))?)
+        osc_payloads.push(encode(Packet.Bundle(1, [Packet.Message("/ping", [])]))?)
+
+        let server_corpus = fz_ws_corpus(true, osc_wire)
+        let client_corpus = fz_ws_corpus(false, osc_wire)
+
+        let fd = std.sys.Fs.open_os(std.path.OsPath.from_str("/dev/null"), .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+
+        // Explicit 16-bit/64-bit length and control-frame boundary checks.
+        let big_text = std.bytes.Bytes.new()
+        for _ in 0..65536 { big_text.push_byte(97u8) }
+        let big_s = big_text.to_str()?
+        let big_pending = std.bytes.Bytes.new()
+        big_pending.push_bytes(fz_ws_frame(false, true, 1u8, big_text.view_of(), [0u8, 0u8, 0u8, 0u8]))
+        let big_ws = WebSocket { client: true, pending: move big_pending, paths: Map.new(), closed: false }
+        assert fz_ws_check_text(mut big_ws, fd, big_s)
+
+        let work = std.bytes.Bytes.new()
+        let i: u64 = 0
+        let text_ok: u64 = 0
+        let osc_ok: u64 = 0
+        let closed_ok: u64 = 0
+        let malformed: u64 = 0
+        let ioerr: u64 = 0
+        let semantic_checked: u64 = 0
+        let mismatches: u64 = 0
+        while i < n {
+            let is_client = rng.below(2) == 0
+            let masked = !is_client
+            let mode = rng.below(100)
+            let semantic = mode < 30
+            let expected_text = ""
+            let expected_osc: Vec<u8> = []
+            let expect_osc = false
+            if semantic {
+                let kind = rng.below(3)
+                let key: [u8; 4] = [rng.next().to_u8(), rng.next().to_u8(), rng.next().to_u8(), rng.next().to_u8()]
+                if kind == 0 {
+                    expected_text = fz_random_text(mut rng, 48)
+                    let payload = std.bytes.of_str(expected_text)
+                    let wire = fz_ws_frame(masked, true, 1u8, payload, key)
+                    work.clear()
+                    work.push_bytes(wire)
+                } else if kind == 1 {
+                    let payload = osc_payloads[rng.below(osc_payloads.len())]
+                    expected_osc = payload.clone()
+                    expect_osc = true
+                    let wire = fz_ws_frame(masked, true, 2u8, payload, key)
+                    work.clear()
+                    work.push_bytes(wire)
+                } else {
+                    expected_text = fz_random_text(mut rng, 48)
+                    let payload = std.bytes.of_str(expected_text)
+                    let split = rng.below(expected_text.len() + 1)
+                    let key2: [u8; 4] = [rng.next().to_u8(), rng.next().to_u8(), rng.next().to_u8(), rng.next().to_u8()]
+                    work.clear()
+                    work.push_bytes(fz_ws_frame(masked, false, 1u8, payload[..split], key))
+                    work.push_bytes(fz_ws_frame(masked, true, 0u8, payload[split..], key2))
+                }
+            } else if mode < 55 {
+                if is_client {
+                    let base = client_corpus[rng.below(client_corpus.len())]
+                    fz_corrupt(mut work, base, mut rng)
+                } else {
+                    let base = server_corpus[rng.below(server_corpus.len())]
+                    fz_corrupt(mut work, base, mut rng)
+                }
+            } else if mode < 72 {
+                if is_client {
+                    let base = client_corpus[rng.below(client_corpus.len())]
+                    fz_mutate(mut work, base, mut rng)
+                } else {
+                    let base = server_corpus[rng.below(server_corpus.len())]
+                    fz_mutate(mut work, base, mut rng)
+                }
+            } else if mode < 88 {
+                if is_client {
+                    let base = client_corpus[rng.below(client_corpus.len())]
+                    fz_corrupt(mut work, base, mut rng)
+                } else {
+                    let base = server_corpus[rng.below(server_corpus.len())]
+                    fz_corrupt(mut work, base, mut rng)
+                }
+                let extra = 1 + rng.below(3)
+                for _ in 0..extra {
+                    if work.len() > 0 {
+                        let at = rng.below(work.len())
+                        work.set(at, work.byte(at) ^ rng.next().to_u8())
+                    }
+                }
+            } else if mode < 96 {
+                work.clear()
+                let ops = [0u8, 1u8, 2u8, 3u8, 8u8, 9u8, 10u8, 11u8]
+                let op = ops[rng.below(ops.len())]
+                let fin = rng.below(4) != 0
+                let rsv: u8 = if rng.below(20) == 0 { 0x40u8 } else { 0u8 }
+                work.push_byte(rsv | (if fin { 128u8 } else { 0u8 }) | op)
+                let maskbit: u8 = if masked { 128u8 } else { 0u8 }
+                let len_kind = rng.below(100)
+                if len_kind < 70 {
+                    let n = rng.below(40)
+                    work.push_byte(maskbit | n.to_u8())
+                    if masked {
+                        for _ in 0..4 { work.push_byte(rng.next().to_u8()) }
+                    }
+                    let actual = if rng.below(12) == 0 { rng.below(50) } else { n }
+                    for _ in 0..actual { work.push_byte(rng.next().to_u8()) }
+                } else if len_kind < 99 {
+                    let n = 126 + rng.below(40)
+                    work.push_byte(maskbit | 126u8)
+                    work.push_u16_be(n.to_u16())
+                    if masked {
+                        for _ in 0..4 { work.push_byte(rng.next().to_u8()) }
+                    }
+                    let actual = if rng.below(5) == 0 { rng.below(n + 1) } else { n }
+                    for _ in 0..actual { work.push_byte(rng.next().to_u8()) }
+                } else {
+                    let claimed: u64 = match rng.below(5) {
+                        0 => 0u64,
+                        1 => 65535u64,
+                        2 => 8388609u64,
+                        3 => 0xffffffffffffffffu64,
+                        _ => 65536u64 + rng.below(64),
+                    }
+                    work.push_byte(maskbit | 127u8)
+                    work.push_u64_be(claimed)
+                    if masked {
+                        for _ in 0..4 { work.push_byte(rng.next().to_u8()) }
+                    }
+                    for _ in 0..rng.below(8) { work.push_byte(rng.next().to_u8()) }
+                }
+            } else {
+                fz_random_bytes(mut work, 120, mut rng)
+            }
+
+            let pending = std.bytes.Bytes.new()
+            pending.push_bytes(work.view_of())
+            let ws = WebSocket { client: is_client, pending: move pending, paths: Map.new(), closed: false }
+            if semantic {
+                let ok = if expect_osc {
+                    fz_ws_check_osc(mut ws, fd, expected_osc)
+                } else {
+                    fz_ws_check_text(mut ws, fd, expected_text)
+                }
+                semantic_checked += 1
+                if !ok {
+                    mismatches += 1
+                    if mismatches <= 5 {
+                        std.sys.Stdio.eprintln("FUZZ_WS_BUG iter=${i} seed=${seed} client=${is_client} expected_osc=${expect_osc} expected_text=${expected_text} wire=${fz_wire_text(work.view_of())}")
+                    }
+                }
+            } else {
+                let status = fz_ws_outcome(mut ws, fd)
+                if status == 1 { text_ok += 1 }
+                else if status == 2 { osc_ok += 1 }
+                else if status == 3 { closed_ok += 1 }
+                else if status == 4 { malformed += 1 }
+                else { ioerr += 1 }
+            }
+            i += 1
+        }
+        let elapsed_ms = timer.elapsed_ns() / 1000000u64
+        std.sys.Stdio.eprintln("FUZZ websocket seed=${seed} count=${i} semantic_checked=${semantic_checked} text_ok=${text_ok} osc_ok=${osc_ok} closed_ok=${closed_ok} malformed=${malformed} ioerr=${ioerr} mismatches=${mismatches} elapsed_ms=${elapsed_ms}")
+        assert mismatches == 0
+    }
+}
+
+test "fuzz osc decode seeded" {
+    provide { std.sys.Host } {
+        let n = fz_env_u64("OSC_FUZZ_N", FZ_DEFAULT_N)
+        let seed = fz_env_u64("OSC_FUZZ_SEED", 11463099802975148233u64)
+        let rng = std.rand.seeded(seed)
+        let timer = std.time.Timer.start()
+
+        let corpus: Vec<Vec<u8>> = []
+        corpus.push(encode(Packet.Message("/a", []))?)
+        corpus.push(encode(Packet.Message("/mix/gain", [
+            Arg.Int(-42), Arg.Float(0.5), Arg.Text("café"), Arg.Blob([192, 219, 0]),
+            Arg.True, Arg.False, Arg.Nil, Arg.Impulse,
+        ]))?)
+        corpus.push(encode(Packet.Message("/extended", [
+            Arg.Time(123), Arg.Long(-5000000000), Arg.Double(-1.25),
+            Arg.Char(65), Arg.Color(0xff008080), Arg.Midi(0x01903c7f),
+            Arg.Symbol("sym"),
+        ]))?)
+        corpus.push(encode(Packet.Message("/arr", [
+            Arg.Int(1), Arg.Array([Arg.Text("ok"), Arg.Array([Arg.Int(2), Arg.Float(1.5)])]), Arg.True,
+        ]))?)
+        corpus.push(encode(Packet.Bundle(1, [
+            Packet.Message("/mix/1", [Arg.Int(-42), Arg.Text("café"), Arg.Blob([1, 2, 3])]),
+            Packet.Bundle(2, [Packet.Message("/ping", [])]),
+        ]))?)
+        corpus.push(encode(Packet.Bundle(0x0102030405060708, []))?)
+        corpus.push(fz_vec_of(b"/go\0,TFNIt\0\0\x01\x02\x03\x04\x05\x06\x07\x08"))
+
+        for base in corpus {
+            let packet = decode(base)?
+            let re = encode(packet)?
+            assert std.bytes.eq(re, base)
+        }
+
+        let work = std.bytes.Bytes.new()
+        let alphabet = [0u8, 1u8, 47u8, 44u8, 105u8, 102u8, 115u8, 98u8, 84u8, 70u8, 78u8, 73u8, 116u8, 104u8, 100u8, 83u8, 114u8, 109u8, 91u8, 93u8, 195u8, 169u8, 255u8]
+        let alpha = alphabet
+        let i: u64 = 0
+        let accepted: u64 = 0
+        let rejected: u64 = 0
+        let mismatches: u64 = 0
+        while i < n {
+            let mode = rng.below(100)
+            if mode < 35 {
+                let base = corpus[rng.below(corpus.len())]
+                fz_corrupt(mut work, base, mut rng)
+            } else if mode < 55 {
+                let base = corpus[rng.below(corpus.len())]
+                fz_mutate(mut work, base, mut rng)
+            } else if mode < 75 {
+                fz_random_bytes(mut work, 128, mut rng)
+            } else if mode < 90 {
+                work.clear()
+                let len = rng.below(129)
+                for _ in 0..len { work.push_byte(alpha[rng.below(alpha.len())]) }
+            } else {
+                let base = corpus[rng.below(corpus.len())]
+                fz_corrupt(mut work, base, mut rng)
+                let extra = rng.below(4)
+                for _ in 0..extra {
+                    if work.len() > 0 {
+                        let at = rng.below(work.len())
+                        work.set(at, work.byte(at) ^ rng.next().to_u8())
+                    }
+                }
+            }
+            let parsed = try decode(work.view_of())
+            match parsed {
+                .Err(_) => rejected += 1,
+                .Ok(packet) => {
+                    accepted += 1
+                    let re = try encode(packet)
+                    match re {
+                        .Err(_) => {
+                            mismatches += 1
+                            if mismatches <= 5 {
+                                std.sys.Stdio.eprintln("FUZZ_OSC_BUG iter=${i} seed=${seed} encode_failed wire=${fz_wire_text(work.view_of())}")
+                            }
+                        },
+                        .Ok(wire) => {
+                            if !std.bytes.eq(wire, work.view_of()) {
+                                mismatches += 1
+                                if mismatches <= 5 {
+                                    std.sys.Stdio.eprintln("FUZZ_OSC_BUG iter=${i} seed=${seed} noncanonical wire=${fz_wire_text(work.view_of())} re=${fz_wire_text(wire)}")
+                                }
+                            }
+                        },
+                    }
+                },
+            }
+            i += 1
+        }
+        let elapsed_ms = timer.elapsed_ns() / 1000000u64
+        std.sys.Stdio.eprintln("FUZZ osc seed=${seed} count=${i} accepted=${accepted} rejected=${rejected} mismatches=${mismatches} elapsed_ms=${elapsed_ms}")
+        assert mismatches == 0
+    }
+}
+
+test "fuzz mdns parsers seeded" {
+    provide { std.sys.Host } {
+        let n = fz_env_u64("MDNS_FUZZ_N", FZ_DEFAULT_N)
+        let seed = fz_env_u64("MDNS_FUZZ_SEED", 0xa4f13c92d6e58107u64)
+        let rng = std.rand.seeded(seed)
+        let timer = std.time.Timer.start()
+
+        let svc_q = Service { name: "Mix.1", kind: .Query, host: "studio", ip: std.sys.Ipv4Addr.LOCALHOST, port: 8080 }
+        let svc_u = Service { name: "Mixer", kind: .Udp, host: "studio", ip: std.sys.Ipv4Addr.LOCALHOST, port: 9000 }
+        let corpus: Vec<Vec<u8>> = []
+        corpus.push(browse_packet(.Query)?)
+        corpus.push(browse_packet(.Udp)?)
+        corpus.push(svc_q.announcement(120)?)
+        corpus.push(svc_u.announcement(7)?)
+        corpus.push(svc_q.announcement(0)?)
+        let q = browse_packet(.Udp)?
+        q.put_u16_be(0, 123)
+        corpus.push(answer(svc_u, 10, q)?)
+        corpus.push(fz_vec_of(b"\0\0\x84\0\0\0\0\x01\0\0\0\0\x06STUDIO\x05local\0\0\x01\x80\x01\0\0\0\x78\0\x04\x7f\0\0\x01"))
+
+        assert svc_q.requested(browse_packet(.Query)?)?
+        let checked = Browser.new(.Query)
+        checked.ingest(svc_q.announcement(60)?, 10)?
+        assert checked.services(10)?.len() == 1
+        assert checked.services(71)?.len() == 0
+
+        let work = std.bytes.Bytes.new()
+        let dns_alpha = [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 12u8, 13u8, 16u8, 33u8, 47u8, 63u8, 64u8, 95u8, 97u8, 108u8, 111u8, 99u8, 192u8, 193u8, 194u8, 255u8]
+        let flags_choices = [0u16, 0x8400u16, 0x8000u16, 0x0100u16, 0x8580u16, 0x0003u16, 0x8403u16]
+        let i: u64 = 0
+        let req_ok: u64 = 0
+        let req_err: u64 = 0
+        let req_true: u64 = 0
+        let ingest_ok: u64 = 0
+        let ingest_err: u64 = 0
+        let services_ok: u64 = 0
+        let services_total: u64 = 0
+        let oracle_errors: u64 = 0
+        while i < n {
+            let mode = rng.below(100)
+            if mode < 30 {
+                let base = corpus[rng.below(corpus.len())]
+                fz_corrupt(mut work, base, mut rng)
+            } else if mode < 55 {
+                let base = corpus[rng.below(corpus.len())]
+                fz_mutate(mut work, base, mut rng)
+            } else if mode < 78 {
+                work.clear()
+                work.push_u16_be(rng.next().to_u16())
+                work.push_u16_be(flags_choices[rng.below(flags_choices.len())])
+                let qd = rng.below(4)
+                let an = rng.below(4)
+                let ns = rng.below(2)
+                let ar = rng.below(4)
+                work.push_u16_be(qd.to_u16())
+                work.push_u16_be(an.to_u16())
+                work.push_u16_be(ns.to_u16())
+                work.push_u16_be(ar.to_u16())
+                let body_len = rng.below(140)
+                for _ in 0..body_len { work.push_byte(dns_alpha[rng.below(dns_alpha.len())]) }
+            } else if mode < 90 {
+                fz_random_bytes(mut work, 220, mut rng)
+            } else {
+                let base = corpus[rng.below(corpus.len())]
+                fz_corrupt(mut work, base, mut rng)
+                let extra = 1 + rng.below(3)
+                for _ in 0..extra {
+                    if work.len() > 0 {
+                        let at = rng.below(work.len())
+                        work.set(at, work.byte(at) ^ rng.next().to_u8())
+                    }
+                }
+            }
+
+            let kind: ServiceType = if rng.below(2) == 0 { .Query } else { .Udp }
+            let svc = Service { name: "Mix.1", kind: kind, host: "studio", ip: std.sys.Ipv4Addr.LOCALHOST, port: 8080 }
+            let req = try svc.requested(work.view_of())
+            match req {
+                .Err(_) => req_err += 1,
+                .Ok(found) => {
+                    req_ok += 1
+                    if found { req_true += 1 }
+                },
+            }
+
+            let now = rng.below(5_000_000u64)
+            let browser = Browser.new(kind)
+            let ing = try browser.ingest(work.view_of(), now)
+            match ing {
+                .Err(_) => ingest_err += 1,
+                .Ok(_) => {
+                    ingest_ok += 1
+                    let svcs = try browser.services(now)
+                    match svcs {
+                        .Err(_) => {
+                            oracle_errors += 1
+                            if oracle_errors <= 5 {
+                                std.sys.Stdio.eprintln("FUZZ_MDNS_BUG iter=${i} seed=${seed} services_failed wire=${fz_wire_text(work.view_of())}")
+                            }
+                        },
+                        .Ok(found) => {
+                            services_ok += 1
+                            services_total += found.len()
+                        },
+                    }
+                },
+            }
+            i += 1
+        }
+        let elapsed_ms = timer.elapsed_ns() / 1000000u64
+        std.sys.Stdio.eprintln("FUZZ mdns seed=${seed} count=${i} requested_ok=${req_ok} requested_err=${req_err} requested_true=${req_true} ingest_ok=${ingest_ok} ingest_err=${ingest_err} services_ok=${services_ok} services_total=${services_total} oracle_errors=${oracle_errors} elapsed_ms=${elapsed_ms}")
+        assert oracle_errors == 0
+    }
+}
+
+test "fuzz slip unframe seeded" {
+    provide { std.sys.Host } {
+        let n = fz_env_u64("SLIP_FUZZ_N", FZ_DEFAULT_N)
+        let seed = fz_env_u64("SLIP_FUZZ_SEED", 13240936929862573082u64)
+        let rng = std.rand.seeded(seed)
+        let timer = std.time.Timer.start()
+
+        let samples: Vec<Vec<u8>> = []
+        samples.push(fz_vec_of(b""))
+        samples.push(fz_vec_of(b"\x00"))
+        samples.push(fz_vec_of(b"\xc0"))
+        samples.push(fz_vec_of(b"\xdb"))
+        samples.push(fz_vec_of(b"\xdc"))
+        samples.push(fz_vec_of(b"\xc0\xdb\xdc\x00\xff"))
+        let seq = std.bytes.Bytes.new()
+        for j in 0..32 { seq.push_byte(j.to_u8()) }
+        samples.push(seq.into_vec())
+
+        let corpus: Vec<Vec<u8>> = []
+        for sample in samples { corpus.push(frame(sample)) }
+
+        let work = std.bytes.Bytes.new()
+        let payload = std.bytes.Bytes.new()
+        let restricted = [0u8, 1u8, 192u8, 219u8, 220u8, 255u8]
+        let escapes = [192u8, 219u8, 220u8]
+        let i: u64 = 0
+        let accepted: u64 = 0
+        let rejected: u64 = 0
+        let mismatches: u64 = 0
+        let valid_checked: u64 = 0
+        while i < n {
+            let mode = rng.below(100)
+            let expect_valid = mode < 35
+            if expect_valid {
+                payload.clear()
+                let len = rng.below(65)
+                for _ in 0..len {
+                    if rng.below(8) == 0 {
+                        payload.push_byte(escapes[rng.below(escapes.len())])
+                    } else {
+                        payload.push_byte(rng.next().to_u8())
+                    }
+                }
+                let wire = frame(payload.view_of())
+                work.clear()
+                work.push_bytes(wire)
+            } else if mode < 65 {
+                let base = corpus[rng.below(corpus.len())]
+                fz_mutate(mut work, base, mut rng)
+            } else if mode < 82 {
+                let base = corpus[rng.below(corpus.len())]
+                fz_corrupt(mut work, base, mut rng)
+            } else if mode < 93 {
+                work.clear()
+                work.push_byte(192u8)
+                let len = rng.below(80)
+                for _ in 0..len { work.push_byte(restricted[rng.below(restricted.len())]) }
+                work.push_byte(192u8)
+            } else {
+                fz_random_bytes(mut work, 100, mut rng)
+                if rng.below(2) == 0 && work.len() >= 2 {
+                    work.set(0, 192u8)
+                    work.set(work.len() - 1, 192u8)
+                }
+            }
+            let parsed = try unframe(work.view_of())
+            match parsed {
+                .Err(_) => {
+                    rejected += 1
+                    if expect_valid {
+                        mismatches += 1
+                        if mismatches <= 5 {
+                            std.sys.Stdio.eprintln("FUZZ_SLIP_BUG iter=${i} seed=${seed} rejected_valid wire=${fz_wire_text(work.view_of())}")
+                        }
+                    }
+                },
+                .Ok(decoded) => {
+                    accepted += 1
+                    let rewired = frame(decoded)
+                    if !std.bytes.eq(rewired, work.view_of()) {
+                        mismatches += 1
+                        if mismatches <= 5 {
+                            std.sys.Stdio.eprintln("FUZZ_SLIP_BUG iter=${i} seed=${seed} noncanonical wire=${fz_wire_text(work.view_of())} reframed=${fz_wire_text(rewired)}")
+                        }
+                    }
+                    if expect_valid {
+                        valid_checked += 1
+                        if !std.bytes.eq(decoded, payload.view_of()) {
+                            mismatches += 1
+                            if mismatches <= 5 {
+                                std.sys.Stdio.eprintln("FUZZ_SLIP_BUG iter=${i} seed=${seed} payload mismatch wire=${fz_wire_text(work.view_of())} got=${fz_wire_text(decoded)} want=${fz_wire_text(payload.view_of())}")
+                            }
+                        }
+                    }
+                },
+            }
+            i += 1
+        }
+        let elapsed_ms = timer.elapsed_ns() / 1000000u64
+        std.sys.Stdio.eprintln("FUZZ slip seed=${seed} count=${i} accepted=${accepted} rejected=${rejected} valid_checked=${valid_checked} mismatches=${mismatches} elapsed_ms=${elapsed_ms}")
+        assert mismatches == 0
+    }
+}

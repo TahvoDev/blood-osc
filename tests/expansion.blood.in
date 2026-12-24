@@ -1,0 +1,27 @@
+namespace osc
+
+// An 8 MiB binary frame with almost one argument per byte. The receiver
+// must reject it before constructing millions of Arg values.
+priv fn exercise() needs { std.sys.Net, std.sys.Random } fails { std.sys.IoError, std.Malformed } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let ws = WebSocket { client: true, pending: std.bytes.Bytes.new(), paths: Map.new(), closed: false }
+    ws.pending.push_byte(130)
+    ws.pending.push_byte(127)
+    ws.pending.push_u64_be(BODY_LIMIT)
+    ws.pending.push_str("/a\0\0,")
+    for _ in 0..BODY_LIMIT - 6 { ws.pending.push_byte('T') }
+    ws.pending.push_byte(0)
+    let rejected = try { let _ = ws.receive(listener)?; false } catch {
+        std.Malformed { .. } => true,
+        std.sys.IoError { .. } => false,
+    }
+    if !rejected { fail std.Malformed { at: 0 } }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        exercise() catch { _ => return 1 }
+        0
+    }
+}

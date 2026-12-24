@@ -1,0 +1,169 @@
+namespace osc
+
+// Reusable deterministic fuzzing helpers for the blood-osc package.
+// These deliberately use a fixed SplitMix64 stream (std.rand.Rng) so every
+// run is reproducible from its seed and exact input count.
+
+priv const FZ_DEFAULT_N: u64 = 2_000_000u64
+
+priv fn fz_env_u64(name: str, fallback: u64) -> u64 needs { std.sys.Env } {
+    let text = std.sys.Env.var_non_empty(name) ?? ""
+    std.num.parse_u64(text) ?? fallback
+}
+
+priv fn fz_wire_text(d: [u8]) -> str {
+    let out = ""
+    for i in 0..d.len() {
+        if i != 0 { out.push(",") }
+        std.text.push_u64(mut out, d[i].to_u64())
+    }
+    out
+}
+
+priv fn fz_vec_of(d: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(d)
+    b.into_vec()
+}
+
+priv fn fz_random_bytes(mut out: std.bytes.Bytes, max_len: u64, mut rng: std.rand.Rng) {
+    out.clear()
+    let n = rng.below(max_len + 1)
+    for _ in 0..n { out.push_byte(rng.next().to_u8()) }
+}
+
+priv fn fz_mutate(mut out: std.bytes.Bytes, base: [u8], mut rng: std.rand.Rng) {
+    out.clear()
+    let len = base.len()
+    let op = rng.below(10)
+    if op == 0 {
+        let cut = rng.below(len + 1)
+        out.push_bytes(base[..cut])
+    } else if op == 1 {
+        out.push_bytes(base)
+        if len > 0 {
+            let i = rng.below(len)
+            out.set(i, out.byte(i) ^ rng.next().to_u8())
+        }
+    } else if op == 2 {
+        out.push_bytes(base)
+        if len > 0 {
+            let extremes = [0u8, 1u8, 32u8, 35u8, 44u8, 47u8, 91u8, 93u8, 123u8, 125u8, 127u8, 128u8, 191u8, 192u8, 219u8, 220u8, 221u8, 255u8]
+            out.set(rng.below(len), extremes[rng.below(extremes.len())])
+        }
+    } else if op == 3 {
+        if len > 0 {
+            let i = rng.below(len)
+            out.push_bytes(base[..i])
+            out.push_bytes(base[i + 1..])
+        } else {
+            out.push_bytes(base)
+        }
+    } else if op == 4 {
+        let i = rng.below(len + 1)
+        out.push_bytes(base[..i])
+        out.push_byte(rng.next().to_u8())
+        out.push_bytes(base[i..])
+    } else if op == 5 {
+        let lo = rng.below(len + 1)
+        let hi = lo + rng.below(len - lo + 1)
+        out.push_bytes(base)
+        out.push_bytes(base[lo..hi])
+    } else if op == 6 {
+        out.push_bytes(base)
+        if len >= 4 {
+            let i = rng.below(len - 3)
+            let v: u32 = match rng.below(5) {
+                0 => 0u32,
+                1 => 0xffffffffu32,
+                2 => 0x7fffffffu32,
+                3 => 0x80000000u32,
+                _ => rng.next().to_u32(),
+            }
+            out.put_u32_be(i, v)
+        }
+    } else if op == 7 {
+        out.push_bytes(base)
+        let n = rng.below(9)
+        for _ in 0..n { out.push_byte(rng.next().to_u8()) }
+    } else if op == 8 {
+        out.push_bytes(base)
+        if len > 0 {
+            let i = rng.below(len)
+            let j = rng.below(len)
+            let a = out.byte(i)
+            let b = out.byte(j)
+            out.set(i, b)
+            out.set(j, a)
+        }
+    } else {
+        let lo = rng.below(len + 1)
+        let hi = lo + rng.below(len - lo + 1)
+        out.push_bytes(base[..lo])
+        out.push_bytes(base[hi..])
+    }
+}
+
+/// Length-preserving mutation: useful for codecs that reject wrong sizes early.
+priv fn fz_corrupt(mut out: std.bytes.Bytes, base: [u8], mut rng: std.rand.Rng) {
+    out.clear()
+    out.push_bytes(base)
+    let len = base.len()
+    if len == 0 { return }
+    let op = rng.below(8)
+    if op == 0 {
+        let i = rng.below(len)
+        out.set(i, out.byte(i) ^ (1u8 << rng.below(8).to_u8()))
+    } else if op == 1 {
+        let extremes = [0u8, 1u8, 32u8, 35u8, 44u8, 47u8, 63u8, 64u8, 91u8, 93u8, 123u8, 125u8, 127u8, 128u8, 191u8, 192u8, 219u8, 220u8, 221u8, 255u8]
+        out.set(rng.below(len), extremes[rng.below(extremes.len())])
+    } else if op == 2 {
+        if len >= 4 {
+            let i = rng.below(len - 3)
+            let v: u32 = match rng.below(6) {
+                0 => 0u32,
+                1 => 1u32,
+                2 => 0xffffffffu32,
+                3 => 0x7fffffffu32,
+                4 => 0x80000000u32,
+                _ => rng.next().to_u32(),
+            }
+            out.put_u32_be(i, v)
+        }
+    } else if op == 3 {
+        if len >= 2 {
+            let i = rng.below(len - 1)
+            let v: u16 = match rng.below(5) {
+                0 => 0u16,
+                1 => 1u16,
+                2 => 0xffffu16,
+                3 => 0x8000u16,
+                _ => rng.next().to_u16(),
+            }
+            out.put_u16_be(i, v)
+        }
+    } else if op == 4 {
+        let i = rng.below(len)
+        let n = rng.below(len - i + 1)
+        for j in i..i + n { out.set(j, 0u8) }
+    } else if op == 5 {
+        let i = rng.below(len)
+        let j = rng.below(len)
+        let a = out.byte(i)
+        let b = out.byte(j)
+        out.set(i, b)
+        out.set(j, a)
+    } else if op == 6 {
+        let i = rng.below(len)
+        let n = 1 + rng.below(4)
+        for j in 0..n {
+            if i + j < len { out.set(i + j, rng.next().to_u8()) }
+        }
+    } else {
+        let n = 2 + rng.below(5)
+        for _ in 0..n {
+            let i = rng.below(len)
+            out.set(i, out.byte(i) ^ rng.next().to_u8())
+        }
+    }
+}
