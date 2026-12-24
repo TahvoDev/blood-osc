@@ -3,12 +3,13 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 from pathlib import Path
 from queue import Queue
-import shutil
 from subprocess import Popen, PIPE, run
 from tempfile import TemporaryDirectory
 from threading import Thread
 
 from websockets.sync.server import serve
+
+from local_probe import prepare_workspace
 
 
 class HostInfo(BaseHTTPRequestHandler):
@@ -36,14 +37,7 @@ with TemporaryDirectory() as tmp, HTTPServer(("127.0.0.1", 0), HostInfo) as http
     Thread(target=server.serve_forever, daemon=True).start()
     ws_port = server.socket.getsockname()[1]
     root = Path(tmp)
-    (root / "osc").mkdir()
-    (root / "probe").mkdir()
-    for source in Path.cwd().glob("*.blood"):
-        if source.is_file():
-            shutil.copy(source, root / "osc")
-    (root / "workspace.blood").write_text('Workspace { members: ["osc", "probe"] }')
-    (root / "probe/package.blood").write_text(
-        'Package { name: "probe", deps: [Dep { name: "osc", caps: [.Net, .Random] }] }')
+    prepare_workspace(root)
     source = Path(__file__).with_suffix("") / "main.blood.in"
     (root / "probe/main.blood").write_text(
         source.read_text().replace("HTTP_PORT", str(http.server_port)).replace("SOCKET_PORT", str(ws_port)))

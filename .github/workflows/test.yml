@@ -1,0 +1,57 @@
+name: Test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      BLOOD_NO_VERDICT_CACHE: "1"
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Install Blood 0.0.21
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL --retry 3 -o blood.tar.gz https://github.com/anomalyco/blood/releases/download/v0.0.21/blood-0.0.21-linux-x86_64.tar.gz
+          echo 'd04da5052614a835d88a8b8f8e6a49d1a0351bdb8d20b0428f71d397247ab53c  blood.tar.gz' | sha256sum -c -
+          mkdir toolchain
+          tar xzf blood.tar.gz -C toolchain
+          echo "$PWD/toolchain" >> "$GITHUB_PATH"
+
+      - name: Check and test
+        run: |
+          blood check
+          blood lint
+          blood test
+          blood test --release
+
+      - name: Test Python interoperability and UDP
+        run: |
+          python3 -m venv .venv
+          .venv/bin/python -m pip install python-osc==1.10.3 websockets==17.4
+          .venv/bin/python tests/interop.py
+          .venv/bin/python tests/live.py --local
+          .venv/bin/python tests/live.py
+
+      - name: Test discovery and WebSocket subscriptions
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y avahi-daemon avahi-utils
+          sudo systemctl start avahi-daemon
+          .venv/bin/python tests/discovery.py

@@ -1,13 +1,17 @@
-"""Exercise the published GitHub package as an external Blood dependency."""
+"""Exercise the published release or the local checkout over UDP."""
+from argparse import ArgumentParser
 from pathlib import Path
 from subprocess import Popen, PIPE, run
 from tempfile import TemporaryDirectory
+import shutil
 import socket
 
 from pythonosc.osc_bundle_builder import OscBundleBuilder
 from pythonosc.osc_bundle import OscBundle
 from pythonosc.osc_message import OscMessage
 from pythonosc.osc_message_builder import OscMessageBuilder
+
+from local_probe import prepare_workspace
 
 
 def corpus():
@@ -47,12 +51,23 @@ def exchange(port):
     print(f"{count} live UDP exchanges passed")
 
 
+parser = ArgumentParser(description=__doc__)
+parser.add_argument("--local", action="store_true", help="build against the current checkout")
+args = parser.parse_args()
+
 with TemporaryDirectory() as temp:
-    for template in Path(__file__).with_suffix("").glob("*.in"):
-        (Path(temp) / template.stem).write_bytes(template.read_bytes())
-    run(["blood", "pkg", "lock"], cwd=temp, check=True)
-    run(["blood", "build", "-o", "./probe"], cwd=temp, check=True)
-    with Popen(["./probe"], cwd=temp, stdout=PIPE) as probe:
+    root = Path(temp)
+    templates = Path(__file__).with_suffix("")
+    if args.local:
+        prepare_workspace(root)
+        shutil.copy(templates / "main.blood.in", root / "probe/main.blood")
+        run(["blood", "build", "probe.main", "-o", "./echo"], cwd=temp, check=True)
+    else:
+        for template in templates.glob("*.in"):
+            (root / template.stem).write_bytes(template.read_bytes())
+        run(["blood", "pkg", "lock"], cwd=temp, check=True)
+        run(["blood", "build", "-o", "./echo"], cwd=temp, check=True)
+    with Popen(["./echo"], cwd=temp, stdout=PIPE) as probe:
         try:
             exchange(int(probe.stdout.readline()))
             assert probe.wait(timeout=3) == 0

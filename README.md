@@ -157,21 +157,25 @@ When a value changes, update the tree and call `ws.publish(peer, tree, "/mix/gai
 
 ## Verification
 
-Run from the repository root with Blood and Clang 16+ on PATH.
+[GitHub Actions](https://github.com/TahvoDev/blood-osc/actions/workflows/test.yml) runs these checks on pushes to main and pull requests while the repository is public. You can also start a run manually from the Actions tab.
+
+To run locally, start in the repository root with Blood and Clang 16+ on PATH.
 
 ```sh
 blood check
 blood lint
+blood test
 blood test --release
 python -m venv .venv
 .venv/bin/python -m pip install python-osc==1.10.3
 .venv/bin/python tests/interop.py
+.venv/bin/python tests/live.py --local
 .venv/bin/python tests/live.py
 ```
 
-The [fixture test](tests/interop.py) rebuilds a nested packet with python-osc, checks Blood's decoded values, then parses an independently constructed Blood packet with python-osc and compares the bytes. The [live test](tests/live.py) fetches the published `v0.1.0` release in a temporary consumer package and exchanges 129 UDP packets over loopback. Run the fixture test for local changes before pushing.
+The [fixture test](tests/interop.py) rebuilds a nested packet with python-osc, checks Blood's decoded values, then parses an independently constructed Blood packet with python-osc and compares the bytes. The [live test](tests/live.py) exchanges 129 UDP packets over loopback using a temporary consumer package. Use `--local` to test the checkout or omit it to fetch the published `v0.1.0` release. CI runs both.
 
-The optional [discovery test](tests/discovery.py) builds the local package, briefly advertises a test service via Avahi and uses loopback HTTP and WebSocket servers. With avahi-daemon running and avahi-publish-service installed, run `.venv/bin/python -m pip install websockets==17.4` followed by `.venv/bin/python tests/discovery.py`.
+CI also runs the [discovery test](tests/discovery.py). This optional local test builds the local package, briefly advertises a test service via Avahi and uses loopback HTTP and WebSocket servers. With avahi-daemon running and avahi-publish-service installed, run `.venv/bin/python -m pip install websockets==17.4` followed by `.venv/bin/python tests/discovery.py`.
 
 Protocol references include the [OSC 1.0 specification](https://opensoundcontrol.stanford.edu/spec-1_0.html), [OSC 1.1 paper and notes](https://opensoundcontrol.stanford.edu/spec-1_1.html) and [Vidvox OSCQuery proposal](https://github.com/Vidvox/OSCQueryProposal).
 
