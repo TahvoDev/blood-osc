@@ -100,8 +100,8 @@ priv fn fz_ws_check_osc(mut ws: WebSocket, fd: std.os.Fd, expected: [u8]) -> boo
 
 test "fuzz websocket parser seeded" {
     provide { std.sys.Host } {
-        let n = fz_env_u64("WS_FUZZ_N", FZ_DEFAULT_N)
-        let seed = fz_env_u64("WS_FUZZ_SEED", 0x9e3779b97f4a7c15u64)
+        let n = std.num.parse_u64(std.sys.Env.var_non_empty("WS_FUZZ_N") ?? "") ?? FZ_DEFAULT_N
+        let seed = std.num.parse_u64(std.sys.Env.var_non_empty("WS_FUZZ_SEED") ?? "") ?? 0x9e3779b97f4a7c15u64
         let rng = std.rand.seeded(seed)
         let timer = std.time.Timer.start()
 
@@ -278,8 +278,8 @@ test "fuzz websocket parser seeded" {
 
 test "fuzz osc decode seeded" {
     provide { std.sys.Host } {
-        let n = fz_env_u64("OSC_FUZZ_N", FZ_DEFAULT_N)
-        let seed = fz_env_u64("OSC_FUZZ_SEED", 11463099802975148233u64)
+        let n = std.num.parse_u64(std.sys.Env.var_non_empty("OSC_FUZZ_N") ?? "") ?? FZ_DEFAULT_N
+        let seed = std.num.parse_u64(std.sys.Env.var_non_empty("OSC_FUZZ_SEED") ?? "") ?? 11463099802975148233u64
         let rng = std.rand.seeded(seed)
         let timer = std.time.Timer.start()
 
@@ -376,8 +376,8 @@ test "fuzz osc decode seeded" {
 
 test "fuzz mdns parsers seeded" {
     provide { std.sys.Host } {
-        let n = fz_env_u64("MDNS_FUZZ_N", FZ_DEFAULT_N)
-        let seed = fz_env_u64("MDNS_FUZZ_SEED", 0xa4f13c92d6e58107u64)
+        let n = std.num.parse_u64(std.sys.Env.var_non_empty("MDNS_FUZZ_N") ?? "") ?? FZ_DEFAULT_N
+        let seed = std.num.parse_u64(std.sys.Env.var_non_empty("MDNS_FUZZ_SEED") ?? "") ?? 0xa4f13c92d6e58107u64
         let rng = std.rand.seeded(seed)
         let timer = std.time.Timer.start()
 
@@ -491,8 +491,8 @@ test "fuzz mdns parsers seeded" {
 
 test "fuzz slip unframe seeded" {
     provide { std.sys.Host } {
-        let n = fz_env_u64("SLIP_FUZZ_N", FZ_DEFAULT_N)
-        let seed = fz_env_u64("SLIP_FUZZ_SEED", 13240936929862573082u64)
+        let n = std.num.parse_u64(std.sys.Env.var_non_empty("SLIP_FUZZ_N") ?? "") ?? FZ_DEFAULT_N
+        let seed = std.num.parse_u64(std.sys.Env.var_non_empty("SLIP_FUZZ_SEED") ?? "") ?? 13240936929862573082u64
         let rng = std.rand.seeded(seed)
         let timer = std.time.Timer.start()
 

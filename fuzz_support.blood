@@ -6,11 +6,6 @@ namespace osc
 
 priv const FZ_DEFAULT_N: u64 = 2_000_000u64
 
-priv fn fz_env_u64(name: str, fallback: u64) -> u64 needs { std.sys.Env } {
-    let text = std.sys.Env.var_non_empty(name) ?? ""
-    std.num.parse_u64(text) ?? fallback
-}
-
 priv fn fz_wire_text(d: [u8]) -> str {
     let out = ""
     for i in 0..d.len() {

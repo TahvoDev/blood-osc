@@ -66,6 +66,7 @@ with TemporaryDirectory() as temp:
         for template in templates.glob("*.in"):
             (root / template.stem).write_bytes(template.read_bytes())
         run(["blood", "pkg", "lock"], cwd=temp, check=True)
+        run(["blood", "check"], cwd=temp, check=True)
         run(["blood", "build", "-o", "./echo"], cwd=temp, check=True)
     with Popen(["./echo"], cwd=temp, stdout=PIPE) as probe:
         try:
