@@ -102,7 +102,6 @@ pub fn encode(packet: Packet) -> Vec<u8> fails { std.Malformed } {
 }
 
 priv fn pack(packet: Packet, depth: u64) -> Vec<u8> fails { std.Malformed } {
-    if depth > 32 { fail std.Malformed { at: 0 } }
     let out = std.bytes.Bytes.new()
     match packet {
         .Message(path, args) => {
@@ -116,6 +115,7 @@ priv fn pack(packet: Packet, depth: u64) -> Vec<u8> fails { std.Malformed } {
             out.push_bytes(data)
         },
         .Bundle(time, packets) => {
+            if depth >= 32 { fail std.Malformed { at: 0 } }
             out.push_str("#bundle\0")
             out.push_u64_be(time)
             for child in packets {
@@ -197,15 +197,23 @@ priv fn read_args(data: [u8], mut at: u64, tags: str, mut index: u64, depth: u64
 }
 
 pub fn decode(data: [u8]) -> Packet fails { std.Malformed } {
-    unpack(data, 0)?
+    decode_limited(data, data.len())?
 }
 
-priv fn unpack(data: [u8], depth: u64) -> Packet fails { std.Malformed } {
-    if depth > 32 || data.len() % 4 != 0 { fail std.Malformed { at: 0 } }
+/// Bound expansion across the whole packet. Charge one unit per packet and
+/// one per type tag byte after the comma, including both array delimiters.
+pub fn decode_limited(data: [u8], limit: u64) -> Packet fails { std.Malformed } {
+    let remaining = limit
+    unpack(data, 0, mut remaining)?
+}
+
+priv fn unpack(data: [u8], depth: u64, mut remaining: u64) -> Packet fails { std.Malformed } {
+    if remaining == 0 || data.len() % 4 != 0 { fail std.Malformed { at: 0 } }
+    remaining -= 1
     let at: u64 = 0
     let path = read_text(data, mut at)?
     if path == "#bundle" {
-        if data.len() < 16 { fail std.Malformed { at } }
+        if depth >= 32 || data.len() < 16 { fail std.Malformed { at } }
         let time = std.bytes.load_u64_be(data, at)
         at += 8
         let children: Vec<Packet> = []
@@ -213,14 +221,15 @@ priv fn unpack(data: [u8], depth: u64) -> Packet fails { std.Malformed } {
             let n = std.bytes.load_u32_be(data, at).to_u64()
             at += 4
             if n == 0 || n > 2147483647 || n > data.len() - at { fail std.Malformed { at } }
-            children.push(unpack(data[at..at + n], depth + 1)?)
+            children.push(unpack(data[at..at + n], depth + 1, mut remaining)?)
             at += n
         }
         return .Bundle(time, move children)
     }
     if !valid_address(path) { fail std.Malformed { at: 0 } }
     let tags = read_text(data, mut at)?
-    if !tags.starts_with(",") { fail std.Malformed { at } }
+    if !tags.starts_with(",") || tags.len() - 1 > remaining { fail std.Malformed { at } }
+    remaining -= tags.len() - 1
     let index: u64 = 1
     let args = read_args(data, mut at, tags, mut index, 0)?
     if at != data.len() { fail std.Malformed { at } }

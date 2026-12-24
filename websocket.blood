@@ -141,7 +141,7 @@ pub fn WebSocket.receive(mut ws: WebSocket, fd: std.os.Fd) -> Event needs { std.
         body.push_bytes(payload)
         if first >= 128 {
             if kind == 1 { return Event.Text(body.to_str()?) }
-            return Event.Osc(decode(body)?)
+            return Event.Osc(decode_limited(body, 65536)?)
         }
     }
     Event.Closed

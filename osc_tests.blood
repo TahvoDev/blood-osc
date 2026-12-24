@@ -141,3 +141,47 @@ test "OSC 1.1 required tags in wire order" {
     assert decode(wire)? == packet
     assert std.bytes.cmp(encode(packet)?, wire) == .Equal
 }
+
+test "empty bundles count toward the 32 level limit" {
+    let packet = Packet.Bundle(1, [])
+    for _ in 1..32 { packet = Packet.Bundle(1, [move packet]) }
+    let wire = encode(packet)?
+    assert decode(wire)? == packet
+
+    let outer = std.bytes.Bytes.new()
+    outer.push_str("#bundle\0")
+    outer.push_u64_be(1)
+    outer.push_u32_be(wire.len().to_u32())
+    outer.push_bytes(wire)
+    assert (try decode(outer)).is_err()
+    assert (try encode(Packet.Bundle(1, [move packet]))).is_err()
+}
+
+test "array depth and floating point wire bits" {
+    // Compare bytes because NaN is unequal to itself and signed zeros compare equal.
+    let args: Vec<Arg> = [Arg.Float(std.f32.from_bits(0x7fc01234)), Arg.Double(std.f64.from_bits(0x8000000000000000))]
+    for _ in 0..32 { args = [Arg.Array(move args)] }
+    let wire = encode(Packet.Message("/x", move args))?
+    assert encode(decode(wire)?)? == wire
+
+    let too_deep = std.bytes.Bytes.new()
+    too_deep.push_str("/x\0\0,")
+    for _ in 0..33 { too_deep.push_byte('[') }
+    for _ in 0..33 { too_deep.push_byte(']') }
+    too_deep.push_byte(0)
+    assert (try decode(too_deep)).is_err()
+    let empty: Vec<Arg> = []
+    for _ in 0..33 { empty = [Arg.Array(move empty)] }
+    assert (try encode(Packet.Message("/x", move empty))).is_err()
+}
+
+test "decode limit is shared by sibling packets and arrays" {
+    let packet = Packet.Bundle(1, [
+        Packet.Message("/a", [Arg.Array([Arg.True])]),
+        Packet.Message("/b", [Arg.Nil, Arg.False])
+    ])
+    let wire = encode(packet)?
+    assert decode_limited(wire, 8)? == packet
+    assert (try decode_limited(wire, 7)).is_err()
+    assert (try decode_limited(encode(Packet.Bundle(1, []))?, 0)).is_err()
+}
