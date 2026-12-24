@@ -9,7 +9,7 @@ Add this dependency to the `deps` list in your Blood package and run `blood pkg 
 ```blood
 Dep {
     name: "osc"
-    source: .Git { url: "https://github.com/TahvoDev/blood-osc.git", tag: "v0.1.0" }
+    source: .Git { url: "https://github.com/TahvoDev/blood-osc.git", tag: "v0.2.0" }
     caps: [.Net, .Random]
 }
 ```
@@ -187,7 +187,7 @@ python -m venv .venv
 .venv/bin/python tests/live.py
 ```
 
-The [fixture test](tests/interop.py) rebuilds a nested packet with python-osc, checks Blood's decoded values, then parses an independently constructed Blood packet with python-osc and compares the bytes. The [live test](tests/live.py) exchanges 129 UDP packets over loopback using a temporary consumer package. Use `--local` to test the checkout or omit it to fetch the published `v0.1.0` release. CI runs both.
+The [fixture test](tests/interop.py) rebuilds a nested packet with python-osc, checks Blood's decoded values, then parses an independently constructed Blood packet with python-osc and compares the bytes. The [live test](tests/live.py) exchanges 129 UDP packets over loopback using a temporary consumer package. Use `--local` to test the checkout or omit it to fetch the published `v0.2.0` release. CI runs both.
 
 CI also runs the [discovery test](tests/discovery.py). This optional local test builds the local package, briefly advertises a test service via Avahi and uses loopback HTTP and WebSocket servers. With avahi-daemon running and avahi-publish-service installed, run `.venv/bin/python -m pip install websockets==17.4` followed by `.venv/bin/python tests/discovery.py`.
 

@@ -4,7 +4,7 @@ Package {
     deps: [
         Dep {
             name: "osc"
-            source: .Git { url: "https://github.com/TahvoDev/blood-osc.git", tag: "v0.1.0" }
+            source: .Git { url: "https://github.com/TahvoDev/blood-osc.git", tag: "v0.2.0" }
             caps: [.Net, .Random]
         }
     ]
