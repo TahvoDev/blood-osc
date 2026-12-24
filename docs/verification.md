@@ -68,6 +68,10 @@ The [driver](../tests/bench.py) runs one warmup and six timed processes per impl
 
 | Implementation | Six measured round trips/s | Median |
 | --- | --- | ---: |
-| blood-osc | 3400787, 3398208, 3386597, 3397452, 3341464, 3398677 | 3,397,830 |
-| liblo | 3775499, 3711621, 3709981, 3765533, 3776563, 3556651 | 3,738,577 |
-| oscpack | 12136852, 11981096, 11941155, 12183320, 11976472, 12134405 | 12,057,750.5 |
+| blood-osc | 5039998, 5042036, 5043639, 5040492, 5031211, 5035183 | 5,040,245 |
+| liblo | 3777082, 3776566, 3775397, 3772033, 3686730, 3775607 | 3,775,502 |
+| oscpack | 11920423, 11935219, 12144353, 11963736, 12133383, 12170759 | 12,048,559.5 |
+
+The timed loop includes checking the decoded arguments. Compared with [the previous version](https://github.com/TahvoDev/blood-osc/commit/eccfca588d3f78757aca25b7914f0b97416901cc), Blood's allocation profiler reported three allocations per iteration, down from seven. Direct comparisons of scalar `Arg` values eliminated four allocations in those checks.
+
+To isolate the codec changes, a separate run matched the decoded `Float` and `Text` variants and compared their contents directly in both versions. Median time for one million iterations fell from 214.3 ms to 187.5 ms over six interleaved runs, a 14% throughput gain. The chart uses the unchanged driver above.

@@ -161,7 +161,7 @@ When a value changes, update the tree and call `ws.publish(peer, tree, "/mix/gai
 
 ![Codec throughput for a mixed OSC message](docs/throughput.svg)
 
-Single-core encode and decode of `/mix` with an integer, float and string. Blood builds owned packets, liblo allocates messages and oscpack uses a stack buffer and views. These numbers exclude networking. See the [test results and reproduction steps](docs/verification.md) for UDP latency, loss, memory and parser coverage.
+Single-core encoding, decoding and value checks for `/mix` with an integer, float and string. Blood builds owned packets, liblo allocates messages and oscpack uses a stack buffer and views. These numbers exclude networking. See the [test results and reproduction steps](docs/verification.md) for UDP latency, loss, memory and parser coverage.
 
 ## Verification
 

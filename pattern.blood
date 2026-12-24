@@ -96,12 +96,12 @@ priv fn match_bytes(pattern: [u8], path: [u8]) -> bool {
 }
 
 /// Check OSC address syntax before accepting it on either side of the codec.
-priv fn valid_address(path: str) -> bool {
-    if !path.starts_with("/") { return false }
+priv fn valid_address(path: [u8]) -> bool {
+    if path.len() == 0 || path[0] != '/' { return false }
     let close: u8 = 0
     let start: u64 = 0
-    for i in 0..path.len() {
-        let c = path.byte(i)
+    for i in 1..path.len() {
+        let c = path[i]
         if c <= 32 || c == 127 || c == '#' { return false }
         match c {
             '[' | '{' => {

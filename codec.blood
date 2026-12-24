@@ -1,11 +1,34 @@
 namespace osc
 
-@derive(std.Eq)
 pub enum Arg {
     Int(i32), Float(f32), Text(str), Blob(Vec<u8>),
     True, False, Nil, Impulse, Time(u64), Long(i64), Double(f64),
     Char(u32), Color(u32), Midi(u32), Symbol(str),
     Array(Vec<Arg>),
+}
+
+// Compare scalar arguments directly, without a traversal stack.
+impl std.Eq for Arg {
+    fn eq(a: Arg, b: Arg) -> bool {
+        match a {
+            .Int(x) => match b { .Int(y) => x == y, _ => false },
+            .Float(x) => match b { .Float(y) => x == y, _ => false },
+            .Text(x) => match b { .Text(y) => x == y, _ => false },
+            .Blob(x) => match b { .Blob(y) => x == y, _ => false },
+            .True => match b { .True => true, _ => false },
+            .False => match b { .False => true, _ => false },
+            .Nil => match b { .Nil => true, _ => false },
+            .Impulse => match b { .Impulse => true, _ => false },
+            .Time(x) => match b { .Time(y) => x == y, _ => false },
+            .Long(x) => match b { .Long(y) => x == y, _ => false },
+            .Double(x) => match b { .Double(y) => x == y, _ => false },
+            .Char(x) => match b { .Char(y) => x == y, _ => false },
+            .Color(x) => match b { .Color(y) => x == y, _ => false },
+            .Midi(x) => match b { .Midi(y) => x == y, _ => false },
+            .Symbol(x) => match b { .Symbol(y) => x == y, _ => false },
+            .Array(x) => match b { .Array(y) => x == y, _ => false },
+        }
+    }
 }
 
 @derive(std.Eq)
@@ -14,8 +37,10 @@ pub enum Packet {
     Bundle(u64, Vec<Packet>),
 }
 
-priv fn pad(mut out: std.bytes.Bytes) {
-    while out.len() % 4 != 0 { out.push_byte(0) }
+@inline(always)
+priv fn terminate(mut out: std.bytes.Bytes) {
+    // Include the required NUL even when the field is already aligned.
+    out.resize(out.len() + (4 - out.len() % 4), 0)
 }
 
 priv fn put_tags(mut out: std.bytes.Bytes, args: Vec<Arg>, depth: u64, start: u64) fails { std.Malformed } {
@@ -57,14 +82,13 @@ priv fn put_data(mut out: std.bytes.Bytes, args: Vec<Arg>, start: u64) fails { s
             .Text(x) | .Symbol(x) => {
                 if std.bytes.find_byte(x, 0, x.len(), 0) != x.len() { fail std.Malformed { at: out.len() - start } }
                 out.push_str(x)
-                out.push_byte(0)
-                pad(mut out)
+                terminate(mut out)
             },
             .Blob(x) => {
                 if x.len() > 2147483647 { fail std.Malformed { at: out.len() - start } }
                 out.push_u32_be(x.len().to_u32())
                 out.push_bytes(x)
-                pad(mut out)
+                if x.len() % 4 != 0 { terminate(mut out) }
             },
             .Long(x) => out.push_u64_be(x.to_u64()),
             .Double(x) => out.push_u64_be(x.to_bits()),
@@ -88,12 +112,10 @@ priv fn pack(mut out: std.bytes.Bytes, packet: Packet, depth: u64) fails { std.M
         .Message(path, args) => {
             if !valid_address(path) { fail std.Malformed { at: 0 } }
             out.push_str(path)
-            out.push_byte(0)
-            pad(mut out)
+            terminate(mut out)
             out.push_byte(',')
             put_tags(mut out, args, 0, start)?
-            out.push_byte(0)
-            pad(mut out)
+            terminate(mut out)
             let payload = out.len()
             put_data(mut out, args, payload)?
         },
@@ -113,6 +135,7 @@ priv fn pack(mut out: std.bytes.Bytes, packet: Packet, depth: u64) fails { std.M
     }
 }
 
+@inline(always)
 priv fn padding(data: [u8], mut at: u64) fails { std.Malformed } {
     while at % 4 != 0 {
         if at >= data.len() || data[at] != 0 { fail std.Malformed { at } }
@@ -120,6 +143,7 @@ priv fn padding(data: [u8], mut at: u64) fails { std.Malformed } {
     }
 }
 
+@inline(always)
 priv fn read_field(data: [u8], mut at: u64) -> [u8] fails { std.Malformed } {
     let start = at
     let end = data.find_byte(at, data.len(), 0)
@@ -129,8 +153,25 @@ priv fn read_field(data: [u8], mut at: u64) -> [u8] fails { std.Malformed } {
     data[start..end]
 }
 
+@inline(always)
 priv fn read_text(data: [u8], mut at: u64) -> str fails { std.Malformed } {
     std.text.from_utf8_slice(read_field(data, mut at)?)?
+}
+
+@inline(always)
+priv fn read_u32(data: [u8], mut at: u64) -> u32 fails { std.Malformed } {
+    if data.len() - at < 4 { fail std.Malformed { at } }
+    let value = std.bytes.load_u32_be(data, at)
+    at += 4
+    value
+}
+
+@inline(always)
+priv fn read_u64(data: [u8], mut at: u64) -> u64 fails { std.Malformed } {
+    if data.len() - at < 8 { fail std.Malformed { at } }
+    let value = std.bytes.load_u64_be(data, at)
+    at += 8
+    value
 }
 
 priv fn read_args(data: [u8], mut at: u64, tags: [u8], mut index: u64, depth: u64) -> Vec<Arg> fails { std.Malformed } {
@@ -143,23 +184,15 @@ priv fn read_args(data: [u8], mut at: u64, tags: [u8], mut index: u64, depth: u6
     while index < tags.len() {
         let tag = tags[index]
         index += 1
-        let pos = at
-        let width: u64 = match tag {
-            'i' | 'f' | 'b' | 'r' | 'm' | 'c' => 4,
-            't' | 'h' | 'd' => 8,
-            _ => 0,
-        }
-        if width > data.len() - at { fail std.Malformed { at } }
-        at += width
         let arg: Arg = match tag {
-            'i' => .Int(std.bytes.load_i32_be(data, pos)),
-            'f' => .Float(std.f32.from_bits(std.bytes.load_u32_be(data, pos))),
-            'h' => .Long(std.bytes.load_i64_be(data, pos)),
-            'd' => .Double(std.f64.from_bits(std.bytes.load_u64_be(data, pos))),
-            't' => .Time(std.bytes.load_u64_be(data, pos)),
-            'r' => .Color(std.bytes.load_u32_be(data, pos)),
-            'm' => .Midi(std.bytes.load_u32_be(data, pos)),
-            'c' => .Char(std.bytes.load_u32_be(data, pos)),
+            'i' => .Int(read_u32(data, mut at)?.to_i32()),
+            'f' => .Float(std.f32.from_bits(read_u32(data, mut at)?)),
+            'h' => .Long(read_u64(data, mut at)?.to_i64()),
+            'd' => .Double(std.f64.from_bits(read_u64(data, mut at)?)),
+            't' => .Time(read_u64(data, mut at)?),
+            'r' => .Color(read_u32(data, mut at)?),
+            'm' => .Midi(read_u32(data, mut at)?),
+            'c' => .Char(read_u32(data, mut at)?),
             's' => .Text(read_text(data, mut at)?),
             'S' => .Symbol(read_text(data, mut at)?),
             'T' => .True,
@@ -167,12 +200,13 @@ priv fn read_args(data: [u8], mut at: u64, tags: [u8], mut index: u64, depth: u6
             'N' => .Nil,
             'I' => .Impulse,
             'b' => {
-                let n = std.bytes.load_u32_be(data, pos).to_u64()
+                let n = read_u32(data, mut at)?.to_u64()
                 if n > 2147483647 || n > data.len() - at { fail std.Malformed { at } }
-                let blob = std.bytes.Bytes.new()
-                blob.push_bytes(data[at..at + n])
+                let start = at
                 at += n
                 padding(data, mut at)?
+                let blob = std.bytes.Bytes.with_capacity(n)
+                blob.push_bytes(data[start..start + n])
                 Arg.Blob(blob.into_vec())
             },
             '[' => .Array(read_args(data, mut at, tags, mut index, depth + 1)?),
@@ -206,12 +240,10 @@ priv fn unpack(data: [u8], depth: u64, mut remaining: u64) -> Packet fails { std
     let path = read_text(data, mut at)?
     if path == "#bundle" {
         if depth >= 32 || data.len() < 16 { fail std.Malformed { at } }
-        let time = std.bytes.load_u64_be(data, at)
-        at += 8
+        let time = read_u64(data, mut at)?
         let children: Vec<Packet> = []
         while at < data.len() {
-            let n = std.bytes.load_u32_be(data, at).to_u64()
-            at += 4
+            let n = read_u32(data, mut at)?.to_u64()
             if n == 0 || n > 2147483647 || n > data.len() - at { fail std.Malformed { at } }
             children.push(unpack(data[at..at + n], depth + 1, mut remaining)?)
             at += n
@@ -220,11 +252,19 @@ priv fn unpack(data: [u8], depth: u64, mut remaining: u64) -> Packet fails { std
     }
     if !valid_address(path) { fail std.Malformed { at: 0 } }
     let tags = read_field(data, mut at)?
-    std.bytes.validate_utf8(tags)?
-    if !tags.starts_with(",") || tags.len() - 1 > remaining { fail std.Malformed { at } }
+    if tags.len() == 0 || tags[0] != ',' || tags.len() - 1 > remaining {
+        std.bytes.validate_utf8(tags)?
+        fail std.Malformed { at }
+    }
     remaining -= tags.len() - 1
     let index: u64 = 1
-    let args = read_args(data, mut at, tags, mut index, 0)?
+    // Every accepted tag is ASCII. On failure preserve UTF-8 error offsets.
+    let args = read_args(data, mut at, tags, mut index, 0) catch {
+        err => {
+            std.bytes.validate_utf8(tags)?
+            fail err
+        }
+    }
     if at != data.len() { fail std.Malformed { at } }
     .Message(move path, move args)
 }
