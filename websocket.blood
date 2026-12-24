@@ -1,0 +1,178 @@
+namespace osc
+
+/// One state per connected socket. The caller owns and closes the descriptor.
+pub struct WebSocket {
+    priv client: bool,
+    priv pending: std.bytes.Bytes,
+    priv paths: Map<str, bool>,
+    priv closed: bool,
+}
+
+pub enum Event { Text(str), Osc(Packet), Closed }
+
+priv fn header(h: Headers, key: str) -> str fails { std.Malformed } {
+    h.fields.get(key) catch { _ => fail std.Malformed { at: 0 } }
+}
+
+priv fn check_upgrade(h: Headers) fails { std.Malformed } {
+    if std.text.ascii_lower_str(header(h, "upgrade")?) != "websocket" { fail std.Malformed { at: 0 } }
+    for token in std.text.ascii_lower_str(header(h, "connection")?).split(",") {
+        if token.trim() == "upgrade" { return }
+    }
+    fail std.Malformed { at: 0 }
+}
+
+priv fn accept_key(key: str) -> str {
+    let input = "${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+    std.enc.base64_str(std.crypto.sha1(input), .Standard)
+}
+
+pub fn WebSocket.server(fd: std.os.Fd) -> WebSocket needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let data = std.bytes.Bytes.new()
+    let h = read_headers(fd, mut data)?
+    check_upgrade(h)?
+    let key = header(h, "sec-websocket-key")?
+    if h.first != "GET / HTTP/1.1" || !h.fields.contains("host") || header(h, "sec-websocket-version")? != "13" || std.enc.base64_decode_vec(key, .Standard)?.len() != 16 {
+        fail std.Malformed { at: 0 }
+    }
+    std.sys.Net.send(fd, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept_key(key)}\r\n\r\n")?
+    WebSocket { client: false, pending: move data, paths: Map.new(), closed: false }
+}
+
+priv fn random_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } fails { std.sys.IoError } {
+    std.sys.Random.bytes(n) catch { e => fail std.sys.io_of(e.code, "") }
+}
+
+pub fn WebSocket.client(fd: std.os.Fd, addr: std.sys.SocketAddr) -> WebSocket needs { std.sys.Net, std.sys.Random } fails { std.sys.IoError, std.Malformed } {
+    let key = std.enc.base64_str(random_bytes(16)?, .Standard)
+    std.sys.Net.send(fd, "GET / HTTP/1.1\r\nHost: ${addr.text()}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: $key\r\nSec-WebSocket-Version: 13\r\n\r\n")?
+    let data = std.bytes.Bytes.new()
+    let h = read_headers(fd, mut data)?
+    check_upgrade(h)?
+    if http_status(h)? != 101 || header(h, "sec-websocket-accept")? != accept_key(key) || h.fields.contains("sec-websocket-extensions") || h.fields.contains("sec-websocket-protocol") {
+        fail std.Malformed { at: 0 }
+    }
+    WebSocket { client: true, pending: move data, paths: Map.new(), closed: false }
+}
+
+priv fn WebSocket.write(ws: WebSocket, fd: std.os.Fd, op: u8, payload: [u8]) needs { std.sys.Net, std.sys.Random } fails { std.sys.IoError, std.Malformed } {
+    if ws.closed || payload.len > BODY_LIMIT { fail std.Malformed { at: 0 } }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(128 + op)
+    let flag: u8 = if ws.client { 128 } else { 0 }
+    if payload.len < 126 { out.push_byte(flag + payload.len.to_u8()) }
+    else if payload.len <= 65535 {
+        out.push_byte(flag + 126)
+        out.push_u16_be(payload.len.to_u16())
+    } else {
+        out.push_byte(flag + 127)
+        out.push_u64_be(payload.len)
+    }
+    if ws.client {
+        let key = random_bytes(4)?
+        out.push_bytes(key)
+        for i in 0..payload.len { out.push_byte(payload[i] ^ key[i % 4]) }
+    } else { out.push_bytes(payload) }
+    std.sys.Net.send(fd, out)?
+}
+
+pub fn WebSocket.close(mut ws: WebSocket, fd: std.os.Fd) needs { std.sys.Net, std.sys.Random } fails { std.sys.IoError, std.Malformed } {
+    if !ws.closed {
+        ws.write(fd, 8, b"")?
+        ws.closed = true
+    }
+}
+
+priv fn WebSocket.frame(mut ws: WebSocket, fd: std.os.Fd) -> (u8, Vec<u8>) needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    fill(fd, mut ws.pending, 2)?
+    let first = ws.pending.view_of()[0]
+    let second = ws.pending.view_of()[1]
+    let op = first & 15
+    if first & 112 != 0 || (second >= 128) == ws.client || (op > 2 && (op < 8 || op > 10)) {
+        fail std.Malformed { at: 0 }
+    }
+    let size = (second & 127).to_u64()
+    if op >= 8 && (first < 128 || size > 125) { fail std.Malformed { at: 0 } }
+    let offset: u64 = 2
+    if size == 126 {
+        fill(fd, mut ws.pending, 4)?
+        size = std.bytes.load_u16_be(ws.pending, 2).to_u64()
+        if size < 126 { fail std.Malformed { at: 2 } }
+        offset = 4
+    } else if size == 127 {
+        fill(fd, mut ws.pending, 10)?
+        size = std.bytes.load_u64_be(ws.pending, 2)
+        if size < 65536 { fail std.Malformed { at: 2 } }
+        offset = 10
+    }
+    if size > BODY_LIMIT { fail std.Malformed { at: 2 } }
+    let start = if ws.client { offset } else { offset + 4 }
+    fill(fd, mut ws.pending, start + size)?
+    let bytes = Vec.new<u8>()
+    bytes.push_bytes(ws.pending.view_range(start, start + size))
+    if !ws.client {
+        for i in 0..size { bytes[i] = bytes[i] ^ ws.pending.view_of()[offset + i % 4] }
+    }
+    ws.pending.consume(start + size)
+    (first, move bytes)
+}
+
+pub fn WebSocket.receive(mut ws: WebSocket, fd: std.os.Fd) -> Event needs { std.sys.Net, std.sys.Random } fails { std.sys.IoError, std.Malformed } {
+    let kind: u8 = 0
+    let body = std.bytes.Bytes.new()
+    while !ws.closed {
+        let (first, payload) = ws.frame(fd)?
+        let op = first & 15
+        if op == 8 {
+            if payload.len() == 1 { fail std.Malformed { at: 0 } }
+            if payload.len() >= 2 {
+                let code = std.bytes.load_u16_be(payload, 0)
+                if code < 1000 || code >= 5000 || (code >= 1016 && code < 3000) || code == 1004 || code == 1005 || code == 1006 || code == 1015 { fail std.Malformed { at: 0 } }
+                if !std.bytes.is_valid_utf8(payload[2..]) { fail std.Malformed { at: 2 } }
+            }
+            ws.write(fd, 8, payload)?
+            ws.closed = true
+            break
+        }
+        if op == 9 { ws.write(fd, 10, payload)? }
+        if op >= 8 { continue }
+        if (kind == 0) == (op == 0) || payload.len() > BODY_LIMIT - body.len() { fail std.Malformed { at: 0 } }
+        if op != 0 { kind = op }
+        body.push_bytes(payload)
+        if first >= 128 {
+            if kind == 1 { return Event.Text(body.to_str()?) }
+            return Event.Osc(decode(body)?)
+        }
+    }
+    Event.Closed
+}
+
+pub fn WebSocket.subscribe(ws: WebSocket, fd: std.os.Fd, path: str, listen: bool) needs { std.sys.Net, std.sys.Random } fails { std.sys.IoError, std.Malformed } {
+    if !ws.client || !valid_address(path) { fail std.Malformed { at: 0 } }
+    let cmd = if listen { "LISTEN" } else { "IGNORE" }
+    ws.write(fd, 1, "{\"COMMAND\":\"$cmd\",\"DATA\":${std.json.encode(path)}}")?
+}
+
+pub fn WebSocket.command(mut ws: WebSocket, tree: Tree, text: str) fails { std.Malformed } {
+    if ws.client { fail std.Malformed { at: 0 } }
+    let json = std.json.Value.parse(text) catch { _ => fail std.Malformed { at: 0 } }
+    let cmd = json.get("COMMAND") catch { _ => fail std.Malformed { at: 0 } }
+    let data = json.get("DATA") catch { _ => fail std.Malformed { at: 0 } }
+    let .Some(path) = data.as_str() else { fail std.Malformed { at: 0 } }
+    let .Some(action) = cmd.as_str() else { fail std.Malformed { at: 0 } }
+    if action == "IGNORE" { let _ = ws.paths.remove(path) }
+    else if action == "LISTEN" && tree.readable(path) { ws.paths.insert(path.clone(), true) }
+    else { fail std.Malformed { at: 0 } }
+}
+
+priv fn Tree.readable(tree: Tree, path: str) -> bool {
+    let .Some(id) = tree.paths.lookup(path) else { return false }
+    tree.nodes[id].access % 2 == 1
+}
+
+/// Publish one method update, checking current access even after re-registration.
+pub fn WebSocket.publish(ws: WebSocket, fd: std.os.Fd, tree: Tree, path: str, args: Vec<Arg>) -> bool needs { std.sys.Net, std.sys.Random } fails { std.sys.IoError, std.Malformed } {
+    if ws.closed || !ws.paths.contains(path) || !tree.readable(path) { return false }
+    ws.write(fd, 2, encode(Packet.Message(path.clone(), args.clone()))?)?
+    true
+}

@@ -1,0 +1,198 @@
+namespace osc
+
+priv struct Node {
+    children: Map<str, u64>,
+    attrs: Map<str, std.json.Value>,
+    access: u8,
+}
+
+pub struct Tree {
+    priv name: str,
+    priv port: u16,
+    priv ws_port: u16,
+    priv nodes: Vec<Node>,
+    priv paths: Map<str, u64>,
+}
+
+pub struct Response { pub status: u16, pub body: str }
+
+priv fn node(path: str) -> Node {
+    let attrs = Map.new<str, std.json.Value>()
+    attrs.insert("FULL_PATH", std.json.Value.Str(path.clone()))
+    Node { children: Map.new(), attrs: move attrs, access: 0 }
+}
+
+pub fn Tree.new(name: str, port: u16) -> Tree {
+    let paths = Map.new<str, u64>()
+    paths.insert("/", 0)
+    Tree { name: name.clone(), port, ws_port: 0, nodes: [node("/")], paths: move paths }
+}
+
+priv fn valid_tags(tags: str) -> bool {
+    let depth: u64 = 0
+    for i in 0..tags.len() {
+        match tags.byte(i) {
+            '[' => depth += 1,
+            ']' => {
+                if depth == 0 { return false }
+                depth -= 1
+            },
+            'i' | 'f' | 's' | 'b' | 'T' | 'F' | 'N' | 'I' | 't' | 'h' | 'd' | 'S' | 'm' | 'r' | 'c' => (),
+            _ => return false,
+        }
+        if depth > 32 { return false }
+    }
+    depth == 0
+}
+
+/// Register a method, creating ancestor containers. Tags omit the leading comma.
+pub fn Tree.add(mut tree: Tree, path: str, tags: str, access: u8) fails { std.Malformed } {
+    if !valid_address(path) || path.ends_with("/") || path.contains("//") || access > 3 || !valid_tags(tags) {
+        fail std.Malformed { at: 0 }
+    }
+    for i in 0..path.len() {
+        match path.byte(i) {
+            0 | ' ' | '#' | '*' | ',' | '?' | '[' | ']' | '{' | '}' => fail std.Malformed { at: i },
+            _ => (),
+        }
+    }
+    let parts = path[1..].clone().split("/")
+    if parts.len() > 64 { fail std.Malformed { at: 0 } }
+    let prefix = ""
+    let parent: u64 = 0
+    for part in parts {
+        prefix.push("/")
+        prefix.push(part)
+        if tree.paths.lookup(prefix) is .Some(id) {
+            parent = id
+        } else {
+            let id = tree.nodes.len()
+            tree.nodes.push(node(prefix))
+            tree.paths.insert(prefix.clone(), id)
+            tree.nodes[parent].children.insert(part.clone(), id)
+            parent = id
+        }
+    }
+    for key in extensions() { let _ = tree.nodes[parent].attrs.remove(key) }
+    tree.nodes[parent].access = access
+    tree.nodes[parent].attrs.insert("TYPE", std.json.Value.Str(tags.clone()))
+    tree.nodes[parent].attrs.insert("ACCESS", std.json.Value.from_u64(access.to_u64()))
+}
+
+priv fn extensions() -> Vec<str> {
+    ["VALUE", "RANGE", "DESCRIPTION", "TAGS", "EXTENDED_TYPE", "UNIT", "CRITICAL", "CLIPMODE", "OVERLOADS"]
+}
+
+/// Values are JSON fragments. The caller supplies the per-argument shape.
+pub fn Tree.set(mut tree: Tree, path: str, key: str, json: str) fails { std.Malformed } {
+    let .Some(id) = tree.paths.lookup(path) else { fail std.Malformed { at: 0 } }
+    if !extensions().contains(key) || (key == "VALUE" && tree.nodes[id].access % 2 == 0) {
+        fail std.Malformed { at: 0 }
+    }
+    let value = std.json.Value.parse(json) catch { _ => fail std.Malformed { at: 0 } }
+    tree.nodes[id].attrs.insert(key.clone(), move value)
+}
+
+pub fn Tree.websocket_port(mut tree: Tree, port: u16) { tree.ws_port = port }
+
+priv fn host_info(tree: Tree) -> str {
+    let ext = Map.new<str, bool>()
+    ext.insert("ACCESS", true)
+    for key in extensions() { ext.insert(key.clone(), true) }
+    let name = std.json.encode(tree.name)
+    let ws = ""
+    if tree.ws_port != 0 {
+        ext.insert("LISTEN", true)
+        ws = "\"WS_PORT\":${tree.ws_port},"
+    }
+    let flags = std.json.encode(ext)
+    "{\"NAME\":$name,\"OSC_PORT\":${tree.port},\"OSC_TRANSPORT\":\"UDP\",$ws\"EXTENSIONS\":$flags}"
+}
+
+priv fn describe(tree: Tree, id: u64, key: str) -> str {
+    let n = tree.nodes[id]
+    let fields = Vec.new<str>()
+    for attr in n.attrs.keys_view() {
+        if key == "" || key == attr {
+            if n.attrs.get_view(attr) is .Some(value) {
+                fields.push("${std.json.encode(attr)}:${value.encode()}")
+            }
+        }
+    }
+    if (id == 0 || n.children.len() > 0) && (key == "" || key == "CONTENTS") {
+        let children = Vec.new<str>()
+        for part in n.children.keys_view() {
+            if n.children.lookup(part) is .Some(child) {
+                let body = describe(tree, child, "")
+                children.push("${std.json.encode(part)}:$body")
+            }
+        }
+        fields.push("\"CONTENTS\":{${std.text.join(children, ",")}}")
+    }
+    "{${std.text.join(fields, ",")}}"
+}
+
+priv fn empty(status: u16) -> Response { Response { status, body: "" } }
+
+pub fn Tree.get(tree: Tree, target: str) -> Response {
+    let url = target.split("#")
+    let parts = url[0].split("?")
+    if parts.len() > 2 || !parts[0].starts_with("/") { return empty(400) }
+    let path = ""
+    let key = ""
+    std.enc.push_percent_decode(mut path, parts[0]) catch { std.Malformed { .. } => return empty(400) }
+    if parts.len() == 2 {
+        std.enc.push_percent_decode(mut key, parts[1]) catch { std.Malformed { .. } => return empty(400) }
+    }
+    if key == "HOST_INFO" { return Response { status: 200, body: host_info(tree) } }
+    let .Some(id) = tree.paths.lookup(path) else { return empty(404) }
+    if key == "VALUE" && tree.nodes[id].access % 2 == 0 { return empty(204) }
+    if key != "" && key != "FULL_PATH" && key != "CONTENTS" && key != "TYPE" && key != "ACCESS" && !extensions().contains(key) {
+        return empty(400)
+    }
+    Response { status: 200, body: describe(tree, id, key) }
+}
+
+/// Render one complete HTTP GET request. The transport closes after the response.
+pub fn Tree.http(tree: Tree, request: str) -> str {
+    let lines = request.split("\r\n")
+    let words = lines[0].split(" ")
+    let result = if words.len() != 3 || !request.contains("\r\n\r\n") || (words[2] != "HTTP/1.1" && words[2] != "HTTP/1.0") {
+        empty(400)
+    } else if words[0] != "GET" {
+        empty(405)
+    } else {
+        tree.get(words[1])
+    }
+    let status = match result.status {
+        200 => "200 OK",
+        204 => return "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n",
+        404 => "404 Not Found",
+        405 => "405 Method Not Allowed\r\nAllow: GET",
+        _ => "400 Bad Request",
+    }
+    "HTTP/1.1 $status\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: ${result.body.len()}\r\n\r\n${result.body}"
+}
+
+/// Accept and close one blocking connection. Limit headers to 16 KiB.
+pub fn Tree.serve_one(tree: Tree, listener: std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    let peer = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move peer)
+    let data = std.bytes.Bytes.new()
+    while data.len() < 16384 {
+        let start = if data.len() > 3 { data.len() - 3 } else { 0 }
+        if std.sys.Net.recv_upto(peer, mut data, 16384 - data.len())? == 0 { return }
+        let end = std.bytes.find(data, start, data.len(), "\r\n\r\n")
+        if end < data.len() {
+            let request = data.to_str_range(0, end + 4) catch {
+                std.Malformed { .. } => {
+                    std.sys.Net.send(peer, tree.http(""))?
+                    return
+                },
+            }
+            std.sys.Net.send(peer, tree.http(request))?
+            return
+        }
+    }
+    std.sys.Net.send(peer, "HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")?
+}

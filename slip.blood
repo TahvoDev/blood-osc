@@ -1,0 +1,46 @@
+namespace osc
+
+/// SLIP with END at both boundaries, as recommended for OSC streams.
+pub fn frame(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [192]
+    for b in data {
+        match b {
+            192 => {
+                out.push(219)
+                out.push(220)
+            },
+            219 => {
+                out.push(219)
+                out.push(221)
+            },
+            _ => out.push(b),
+        }
+    }
+    out.push(192)
+    out
+}
+
+/// Decode a single delimited frame. Split a stream on END before calling.
+pub fn unframe(data: [u8]) -> Vec<u8> fails { std.Malformed } {
+    let out: Vec<u8> = []
+    if data.len() < 2 || data[0] != 192 || data[data.len() - 1] != 192 {
+        fail std.Malformed { at: 0 }
+    }
+    let at: u64 = 1
+    while at < data.len() - 1 {
+        match data[at] {
+            192 => fail std.Malformed { at },
+            219 => {
+                at += 1
+                match data[at] {
+                    220 => out.push(192),
+                    221 => out.push(219),
+                    _ => fail std.Malformed { at },
+                }
+            },
+            b => out.push(b),
+        }
+        at += 1
+    }
+    out
+}

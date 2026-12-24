@@ -1,0 +1,129 @@
+namespace osc
+
+test "DNS-SD compressed names, expiry, goodbye and malformed packets" {
+    let s = Service { name: "Mix.1", host: "studio", ip: std.sys.Ipv4Addr.LOCALHOST, port: 8080, kind: .Query }
+    assert s.requested(browse_packet(.Query)?)?
+    assert !s.requested(browse_packet(.Udp)?)?
+    let browser = Browser.new(.Query)
+    let packet = s.announcement(120)?
+    for i in 0..packet.len() { assert (try browser.ingest(packet[..i], 7)).is_err() }
+    browser.ingest(packet, 7)?
+    let found = browser.services(8)?
+    assert found.len() == 1
+    assert found[0].name == "Mix.1"
+    assert found[0].address() == std.sys.SocketAddr.localhost(8080)
+    assert browser.services(127)?.len() == 0
+    browser.ingest(s.announcement(0)?, 10)?
+    assert browser.services(10)?.len() == 0
+    let bad = packet.clone()
+    bad.put_u16_be(12, 0xc00c)
+    assert (try browser.ingest(bad, 7)).is_err()
+}
+
+priv fn response_fixture(wire: [u8]) -> Response needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), .None)?
+    defer std.sys.Net.close_quiet(move client)
+    let peer = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move peer)
+    std.sys.Net.send(peer, wire)?
+    std.sys.Net.shutdown_write(peer)?
+    read_response(client)?
+}
+
+test "HTTP response framing and length bounds" {
+    provide { std.sys.Host } {
+        let r = response_fixture("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\n{\r\n1;ext=x\r\n}\r\n0\r\n\r\n")?
+        assert r.json()?.encode() == "{}"
+        assert response_fixture("HTTP/1.0 404 Not Found\r\n\r\nmissing")?.body == "missing"
+        assert response_fixture("HTTP/1.1 204 No Content\r\n\r\n")?.status == 204
+        let invalid: Option<Response> = try response_fixture("HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n{}")
+        assert invalid is .None
+        let invalid: Option<Response> = try response_fixture("HTTP/1.1 200 OK\r\nContent-Length: 99999999\r\n\r\n")
+        assert invalid is .None
+        let invalid: Option<Response> = try response_fixture("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\n{}")
+        assert invalid is .None
+    }
+}
+
+test "HTTP client and tree round trip" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let addr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
+        let tree = Tree.new("Studio", 9000)
+        tree.add("/a%20", "f", 1)?
+        tree.set("/a%20", "VALUE", "[1]")?
+        let (_, response) = all { tree.serve_one(listener)?, query(addr, "/a%20", "VALUE")? }
+        assert response.status == 200
+        assert response.body == "{\"VALUE\":[1]}"
+    }
+}
+
+test "WebSocket handshake, LISTEN, binary update and IGNORE" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert accept_key("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let addr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
+        let client = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move client)
+        let peer = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        let tree = Tree.new("Studio", 9000)
+        tree.add("/a", "i", 1)?
+        tree.add("/a/b", "i", 1)?
+        tree.add("/write", "i", 2)?
+        assert !tree.get("/?HOST_INFO").body.contains("LISTEN")
+        tree.websocket_port(addr.port())
+        assert tree.get("/?HOST_INFO").body.contains("\"LISTEN\":true")
+        let (c, s) = all { WebSocket.client(client, addr)?, WebSocket.server(peer)? }
+        assert (try s.command(tree, "{\"COMMAND\":\"LISTEN\",\"DATA\":\"/write\"}")).is_err()
+        c.subscribe(client, "/a", true)?
+        let .Text(listen) = s.receive(peer)? else { assert false; return }
+        s.command(tree, listen)?
+        assert !s.publish(peer, tree, "/a/b", [Arg.Int(1)])?
+        assert s.publish(peer, tree, "/a", [Arg.Int(2)])?
+        let .Osc(packet) = c.receive(client)? else { assert false; return }
+        assert packet == Packet.Message("/a", [Arg.Int(2)])
+        c.subscribe(client, "/a", false)?
+        let .Text(ignore) = s.receive(peer)? else { assert false; return }
+        s.command(tree, ignore)?
+        assert !s.publish(peer, tree, "/a", [Arg.Int(3)])?
+        c.close(client)?
+        assert s.receive(peer)? is .Closed
+    }
+}
+
+test "DNS-SD legacy unicast and separate A record" {
+    let s = Service { name: "Mixer", kind: .Udp, host: "studio", ip: std.sys.Ipv4Addr.LOCALHOST, port: 9000 }
+    let q = browse_packet(.Udp)?
+    q.put_u16_be(0, 123)
+    let legacy = answer(s, 10, q)?
+    assert std.bytes.load_u16_be(legacy, 0) == 123
+    let b = Browser.new(.Udp)
+    b.ingest(legacy, 100)?
+    assert b.services(100)?[0].port == 9000
+    assert b.services(110)?.len() == 0
+    let wire = s.announcement(120)?
+    wire.put_u16_be(6, 3)
+    b.ingest(wire[..wire.len()-16], 111)?
+    assert b.services(111)?.len() == 0
+    b.ingest(b"\0\0\x84\0\0\0\0\x01\0\0\0\0\x06STUDIO\x05local\0\0\x01\x80\x01\0\0\0\x78\0\x04\x7f\0\0\x01", 112)?
+    assert b.services(112)?[0].address() == std.sys.SocketAddr.localhost(9000)
+}
+
+test "WebSocket rejects invalid framing before reading payload" {
+    provide { std.sys.Host } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let ws = WebSocket { client: false, pending: std.bytes.Bytes.new(), paths: Map.new(), closed: false }
+        for wire in [b"\x81\x00\0\0", b"\x09\x80\0\0", b"\x82\xfe\0\x01", b"\x83\x80\0\0"] {
+            ws.pending.clear()
+            ws.pending.push_bytes(wire)
+            let rejected = try { let _ = ws.receive(listener)?; false } catch { std.Malformed { .. } => true, std.sys.IoError { .. } => false }
+            assert rejected
+        }
+    }
+}

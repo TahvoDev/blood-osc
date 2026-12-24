@@ -1,0 +1,44 @@
+namespace probe
+
+priv fn run() needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.Malformed } {
+    let fd = osc.mdns_socket()?
+    defer std.sys.Net.close_quiet(move fd)
+    let port = std.sys.Net.local_port(fd)?
+    std.sys.Stdio.write_out("Browsing from $port\n")?
+    let b = osc.Browser.new(.Query)
+    osc.browse(fd, .Query)?
+    while true {
+        let data = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv_from(fd, mut data, 65535)?
+        let now = std.sys.Clock.now() / 1000000000
+        b.ingest(data, now) catch { _ => continue }
+        for s in b.services(now)? {
+            if s.name == "Blood OSC test" && s.port == HTTP_PORT {
+                std.sys.Stdio.write_out("${s.name} at ${s.address().text()}\n")?
+                // Keep the fixture servers on loopback even on a shared LAN.
+                let response = osc.query(std.sys.SocketAddr.localhost(s.port), "/", "HOST_INFO")?
+                let info = response.json()?
+                let port_value = info.get("WS_PORT") catch { _ => fail std.Malformed { at: 0 } }
+                let .Some(ws_port) = port_value.as_u64() else { fail std.Malformed { at: 0 } }
+                if response.status != 200 || ws_port != SOCKET_PORT { fail std.Malformed { at: 0 } }
+                let addr = std.sys.SocketAddr.localhost(ws_port.to_u16())
+                let peer = std.sys.Net.connect(addr, .None)?
+                defer std.sys.Net.close_quiet(move peer)
+                let ws = osc.WebSocket.client(peer, addr)?
+                ws.subscribe(peer, "/gain", true)?
+                let .Osc(packet) = ws.receive(peer)? else { fail std.Malformed { at: 0 } }
+                if packet != osc.Packet.Message("/gain", [osc.Arg.Int(42)]) { fail std.Malformed { at: 0 } }
+                ws.subscribe(peer, "/gain", false)?
+                let .Closed = ws.receive(peer)? else { fail std.Malformed { at: 0 } }
+                return
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run() catch { _ => return 1 }
+        0
+    }
+}

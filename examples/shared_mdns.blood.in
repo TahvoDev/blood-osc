@@ -1,0 +1,14 @@
+namespace demo
+
+/// Linux with std.sys.Host and ffi: Ffi {} in the application manifest.
+/// Share UDP 5353 with local responders that also set SO_REUSEADDR.
+pub fn shared_mdns() -> std.os.Fd from {} needs { std.sys.Net, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    let fd = std.sys.Net.socket(.V4, .Datagram)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.os.set_option(fd, std.os.SOL_SOCKET, std.os.SO_REUSEADDR, 1)?
+    // Linux IPPROTO_IP, IP_MULTICAST_TTL.
+    std.os.set_option(fd, 0, 33, 255)?
+    std.sys.Net.bind(fd, std.sys.SocketAddr.unspecified(5353))?
+    std.sys.Net.join_multicast_v4(fd, std.sys.Ipv4Addr.from_octets([224, 0, 0, 251]), std.sys.Ipv4Addr.UNSPECIFIED)?
+    move fd
+}

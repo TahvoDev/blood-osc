@@ -1,0 +1,299 @@
+namespace osc
+
+@derive(Copy, std.Eq)
+pub enum ServiceType { Query, Udp }
+
+pub struct Service {
+    pub name: str,
+    pub kind: ServiceType,
+    pub host: str,
+    pub ip: std.sys.Ipv4Addr,
+    pub port: u16,
+}
+
+pub fn Service.address(s: Service) -> std.sys.SocketAddr { std.sys.SocketAddr.v4(s.ip, s.port) }
+
+priv fn suffix(kind: ServiceType) -> str {
+    match kind { .Query => "_oscjson._tcp.local", .Udp => "_osc._udp.local" }
+}
+
+priv fn group() -> std.sys.SocketAddr {
+    std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([224, 0, 0, 251]), 5353)
+}
+
+pub fn mdns_socket() -> std.os.Fd from {} needs { std.sys.Net } fails { std.sys.IoError } {
+    // A legacy query from an ephemeral port requests a unicast DNS reply.
+    let fd = std.sys.bind_udp(std.sys.SocketAddr.unspecified(5353)) catch {
+        e => {
+            if e.kind != std.sys.io_of(std.os.EADDRINUSE, "").kind { fail e }
+            return std.sys.bind_udp(std.sys.SocketAddr.unspecified(0))?
+        },
+    }
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.join_multicast_v4(fd, std.sys.Ipv4Addr.from_octets([224, 0, 0, 251]), std.sys.Ipv4Addr.UNSPECIFIED)?
+    move fd
+}
+
+priv fn label(mut out: std.bytes.Bytes, part: str) fails { std.Malformed } {
+    if part.len() == 0 || part.len() > 63 || part.contains("\0") { fail std.Malformed { at: out.len() } }
+    out.push_byte(part.len().to_u8())
+    out.push_str(part)
+}
+
+priv fn service_name(mut out: std.bytes.Bytes, kind: ServiceType) fails { std.Malformed } {
+    for part in suffix(kind).split(".") { label(mut out, part)? }
+    out.push_byte(0)
+}
+
+priv fn question(parts: Vec<str>, kind: u16) -> Vec<u8> fails { std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be(0)
+    out.push_u16_be(1)
+    out.push_u32_be(0)
+    out.push_u16_be(0)
+    for part in parts { label(mut out, part)? }
+    out.push_byte(0)
+    out.push_u16_be(kind)
+    out.push_u16_be(1)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn browse_packet(kind: ServiceType) -> Vec<u8> fails { std.Malformed } {
+    question(suffix(kind).split("."), 12)?
+}
+
+pub fn browse(fd: std.os.Fd, kind: ServiceType) needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let _ = std.sys.Net.send_to(fd, group(), browse_packet(kind)?)?
+}
+
+priv fn record(mut out: std.bytes.Bytes, kind: u16, ttl: u32, size: u16, legacy: bool) {
+    out.push_u16_be(kind)
+    out.push_u16_be(if kind == 12 || legacy { 1 } else { 32769 })
+    out.push_u32_be(ttl)
+    out.push_u16_be(size)
+}
+
+/// PTR, SRV, empty TXT and A. A zero TTL withdraws the service.
+pub fn Service.announcement(s: Service, ttl: u32) -> Vec<u8> fails { std.Malformed } {
+    answer(s, ttl, b"")?
+}
+
+priv fn answer(s: Service, ttl: u32, query_data: [u8]) -> Vec<u8> fails { std.Malformed } {
+    if s.port == 0 || s.host.contains(".") || s.name.len() > 63 || s.host.len() > 63 { fail std.Malformed { at: 0 } }
+    let out = std.bytes.Bytes.new()
+    let legacy = query_data.len != 0
+    let count: u16 = if legacy { std.bytes.load_u16_be(query_data, 4) } else { 0 }
+    out.push_u16_be(if legacy { std.bytes.load_u16_be(query_data, 0) } else { 0 })
+    out.push_u16_be(0x8400)
+    out.push_u16_be(count)
+    out.push_u16_be(4)
+    out.push_u32_be(0)
+    if legacy {
+        let at: u64 = 12
+        for _ in 0..count.to_u64() {
+            let _ = dns_name(query_data, mut at)?
+            at += 4
+            if at > query_data.len || at > 1024 { fail std.Malformed { at } }
+        }
+        out.push_bytes(query_data[12..at])
+    }
+    let service = 0xc000 | out.len().to_u16()
+    service_name(mut out, s.kind)?
+    record(mut out, 12, ttl, s.name.len().to_u16() + 3, legacy)
+    let instance = 0xc000 | out.len().to_u16()
+    label(mut out, s.name)?
+    out.push_u16_be(service)
+    out.push_u16_be(instance)
+    record(mut out, 33, ttl, s.host.len().to_u16() + 14, legacy)
+    out.push_u32_be(0)
+    out.push_u16_be(s.port)
+    let host = 0xc000 | out.len().to_u16()
+    label(mut out, s.host)?
+    label(mut out, "local")?
+    out.push_byte(0)
+    out.push_u16_be(instance)
+    record(mut out, 16, ttl, 1, legacy)
+    out.push_byte(0)
+    out.push_u16_be(host)
+    record(mut out, 1, ttl, 4, legacy)
+    out.push_bytes(s.ip.octets())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn Service.announce(s: Service, fd: std.os.Fd, ttl: u32) needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    if std.sys.Net.local_port(fd)? != 5353 { fail std.sys.io_of(std.os.EADDRINUSE, "") }
+    let _ = std.sys.Net.send_to(fd, group(), s.announcement(ttl)?)?
+}
+
+/// Follow backward compression pointers without advancing the caller past the first one.
+priv fn dns_name(data: [u8], mut at: u64) -> Vec<str> fails { std.Malformed } {
+    let pos = at
+    let parts = Vec.new<str>()
+    let length: u64 = 1
+    let jumps: u64 = 0
+    while pos < data.len {
+        let size = data[pos].to_u64()
+        if size >= 192 {
+            if pos + 2 > data.len || jumps >= 32 { fail std.Malformed { at: pos } }
+            let next = std.bytes.load_u16_be(data, pos).to_u64() & 16383
+            if next < 12 || next >= pos { fail std.Malformed { at: pos } }
+            if jumps == 0 { at = pos + 2 }
+            jumps += 1
+            pos = next
+            continue
+        }
+        pos += 1
+        if size == 0 {
+            if jumps == 0 { at = pos }
+            return move parts
+        }
+        length += size + 1
+        if size > 63 || length > 255 || pos + size > data.len { fail std.Malformed { at: pos } }
+        let part = std.text.from_utf8_slice(data[pos..pos+size])?
+        if part.contains("\0") { fail std.Malformed { at: pos } }
+        parts.push(move part)
+        pos += size
+    }
+    fail std.Malformed { at: pos }
+}
+
+priv fn lower_name(parts: Vec<str>) -> str { std.text.ascii_lower_str(std.text.join(parts, ".")) }
+
+/// Return whether a multicast question requests one of our records.
+pub fn Service.requested(s: Service, data: [u8]) -> bool fails { std.Malformed } {
+    if data.len < 12 || data.len > 65535 { fail std.Malformed { at: 0 } }
+    if std.bytes.load_u16_be(data, 2) & 0xf80f != 0 { return false }
+    let at: u64 = 12
+    let found = false
+    for _ in 0..std.bytes.load_u16_be(data, 4).to_u64() {
+        let parts = dns_name(data, mut at)?
+        if at + 4 > data.len { fail std.Malformed { at } }
+        let kind = std.bytes.load_u16_be(data, at)
+        let class = std.bytes.load_u16_be(data, at+2) & 32767
+        at += 4
+        if class != 1 && class != 255 { continue }
+        let name = lower_name(parts)
+        if (name == suffix(s.kind) && (kind == 12 || kind == 255)) ||
+           (name == std.text.ascii_lower_str("${s.name}.${suffix(s.kind)}") && (kind == 33 || kind == 16 || kind == 255)) ||
+           (name == std.text.ascii_lower_str("${s.host}.local") && (kind == 1 || kind == 255)) { found = true }
+    }
+    found
+}
+
+pub fn Service.respond(s: Service, fd: std.os.Fd, sender: std.sys.SocketAddr, data: [u8], ttl: u32) needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    if !s.requested(data)? { return }
+    if sender.port() == 5353 { s.announce(fd, ttl)? }
+    else {
+        let lifetime: u32 = if ttl > 10 { 10 } else { ttl }
+        let _ = std.sys.Net.send_to(fd, sender, answer(s, lifetime, data)?)?
+    }
+}
+
+priv struct DnsRecord { key: str, value: str, port: u16, expires: u64 }
+
+pub struct Browser { priv kind: ServiceType, priv records: Map<str, DnsRecord> }
+
+pub fn Browser.new(kind: ServiceType) -> Browser { Browser { kind, records: Map.new() } }
+
+priv fn instance_name(parts: Vec<str>, kind: ServiceType) -> bool {
+    parts.len() == 4 && lower_name([parts[1].clone(), parts[2].clone(), parts[3].clone()]) == suffix(kind)
+}
+
+priv fn records(data: [u8], service: ServiceType, now: u64) -> Vec<DnsRecord> fails { std.Malformed } {
+    let result = Vec.new<DnsRecord>()
+    if data.len < 12 || data.len > 65535 { fail std.Malformed { at: 0 } }
+    if std.bytes.load_u16_be(data, 2) & 0xf80f != 0x8000 { return move result }
+    let at: u64 = 12
+    for _ in 0..std.bytes.load_u16_be(data, 4).to_u64() {
+        let _ = dns_name(data, mut at)?
+        at += 4
+        if at > data.len { fail std.Malformed { at } }
+    }
+    let count = std.bytes.load_u16_be(data, 6).to_u64() + std.bytes.load_u16_be(data, 8).to_u64() + std.bytes.load_u16_be(data, 10).to_u64()
+    for _ in 0..count {
+        let owner = dns_name(data, mut at)?
+        if at + 10 > data.len { fail std.Malformed { at } }
+        let kind = std.bytes.load_u16_be(data, at)
+        let class = std.bytes.load_u16_be(data, at+2) & 32767
+        let ttl = std.bytes.load_u32_be(data, at+4).to_u64()
+        let end = at + 10 + std.bytes.load_u16_be(data, at+8).to_u64()
+        at += 10
+        if end > data.len || ttl > 0xffffffffffffffff - now { fail std.Malformed { at } }
+        let expires = now + ttl
+        let name = lower_name(owner)
+        if class == 1 && kind == 12 && name == suffix(service) {
+            let target = dns_name(data, mut at)?
+            if at != end || !instance_name(target, service) { fail std.Malformed { at } }
+            result.push(DnsRecord { key: "ptr:${lower_name(target)}", value: target[0].clone(), port: 0, expires })
+        } else if class == 1 && kind == 33 && instance_name(owner, service) {
+            if at + 6 >= end { fail std.Malformed { at } }
+            let port = std.bytes.load_u16_be(data, at+4)
+            at += 6
+            let target = dns_name(data, mut at)?
+            if at != end { fail std.Malformed { at } }
+            result.push(DnsRecord { key: "srv:$name", value: lower_name(target), port, expires })
+        } else if class == 1 && kind == 1 && name.ends_with(".local") {
+            if end != at + 4 { fail std.Malformed { at } }
+            let ip = std.sys.Ipv4Addr.from_bits(std.bytes.load_u32_be(data, at))
+            result.push(DnsRecord { key: "ip:$name", value: ip.text(), port: 0, expires })
+        }
+        at = end
+    }
+    if at != data.len { fail std.Malformed { at } }
+    move result
+}
+
+/// Feed complete datagrams with monotonic time in seconds. Cache only after validation.
+pub fn Browser.ingest(mut b: Browser, data: [u8], now: u64) fails { std.Malformed } {
+    let updates = records(data, b.kind, now)?
+    for key in b.records.keys() {
+        if b.records.get_view(key) is .Some(r) {
+            if r.expires <= now { let _ = b.records.remove(key) }
+        }
+    }
+    for r in updates {
+        if r.expires <= now { let _ = b.records.remove(r.key) }
+        else if b.records.len() < 1024 || b.records.contains(r.key) { b.records.insert(r.key.clone(), r.clone()) }
+    }
+}
+
+pub fn Browser.services(b: Browser, now: u64) -> Vec<Service> fails { std.Malformed } {
+    let result = Vec.new<Service>()
+    for key in b.records.keys_view() {
+        if !key.starts_with("ptr:") { continue }
+        let .Some(ptr) = b.records.get_view(key) else { continue }
+        let .Some(srv) = b.records.get_view("srv:${key[4..]}") else { continue }
+        let .Some(addr) = b.records.get_view("ip:${srv.value}") else { continue }
+        if ptr.expires <= now || srv.expires <= now || addr.expires <= now || srv.port == 0 { continue }
+        result.push(Service {
+            name: ptr.value.clone(), kind: b.kind, host: srv.value[..srv.value.len()-6].clone(),
+            ip: std.sys.Ipv4Addr.parse(addr.value)?, port: srv.port
+        })
+    }
+    move result
+}
+
+/// Ask for missing SRV or A records when the PTR answer omitted additional records.
+pub fn Browser.resolve(b: Browser, fd: std.os.Fd, now: u64) needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let sent = Map.new<str, bool>()
+    for key in b.records.keys_view() {
+        if !key.starts_with("ptr:") { continue }
+        let .Some(ptr) = b.records.get_view(key) else { continue }
+        if ptr.expires <= now { continue }
+        if b.records.get_view("srv:${key[4..]}") is .Some(srv) {
+            if srv.expires > now && srv.value.ends_with(".local") {
+                if b.records.get_view("ip:${srv.value}") is .Some(ip) {
+                    if ip.expires > now { continue }
+                }
+                if !sent.contains(srv.value) {
+                    let _ = std.sys.Net.send_to(fd, group(), question(srv.value.split("."), 1)?)?
+                    sent.insert(srv.value.clone(), true)
+                }
+                continue
+            }
+        }
+        let parts: Vec<str> = [ptr.value.clone()]
+        parts.append_cloned(suffix(b.kind).split("."))
+        let _ = std.sys.Net.send_to(fd, group(), question(parts, 33)?)?
+    }
+}

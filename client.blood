@@ -1,0 +1,116 @@
+namespace osc
+
+priv const BODY_LIMIT: u64 = 8388608
+
+/// Keep bytes following the delimiter for the body or first WebSocket frame.
+priv fn read_until(fd: std.os.Fd, mut data: std.bytes.Bytes, delimiter: str, limit: u64) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    loop {
+        let end = std.bytes.find(data, 0, data.len(), delimiter)
+        if end < data.len() && end + delimiter.len() <= limit {
+            let line = data.to_str_range(0, end)?
+            data.consume(end + delimiter.len())
+            return line
+        }
+        if data.len() >= limit || std.sys.Net.recv_upto(fd, mut data, limit - data.len())? == 0 {
+            fail std.Malformed { at: data.len() }
+        }
+    }
+}
+
+priv fn fill(fd: std.os.Fd, mut data: std.bytes.Bytes, count: u64) needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    while data.len() < count {
+        if std.sys.Net.recv_upto(fd, mut data, count - data.len())? == 0 { fail std.Malformed { at: data.len() } }
+    }
+}
+
+priv struct Headers { first: str, fields: Map<str, str> }
+
+priv fn read_headers(fd: std.os.Fd, mut data: std.bytes.Bytes) -> Headers needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let lines = read_until(fd, mut data, "\r\n\r\n", 16384)?.split("\r\n")
+    let fields = Map.new<str, str>()
+    for i in 1..lines.len() {
+        let line = lines[i]
+        let pos = line.find(":") catch { _ => fail std.Malformed { at: i } }
+        if pos == 0 { fail std.Malformed { at: i } }
+        let key = std.text.ascii_lower_str(line[..pos].clone())
+        let value = line[pos+1..].clone().trim()
+        if fields.get_cloned(key) is .Some(old) {
+            fields.insert(key.clone(), "$old,$value")
+        } else { fields.insert(key.clone(), value.clone()) }
+    }
+    Headers { first: lines[0].clone(), fields: move fields }
+}
+
+priv fn http_status(h: Headers) -> u16 fails { std.Malformed } {
+    let words = h.first.split(" ")
+    if words.len() < 2 || (words[0] != "HTTP/1.1" && words[0] != "HTTP/1.0") || words[1].len() != 3 {
+        fail std.Malformed { at: 0 }
+    }
+    let code = std.num.parse_u64(words[1]) catch { _ => fail std.Malformed { at: 0 } }
+    if code < 100 || code > 599 { fail std.Malformed { at: 0 } }
+    code.to_u16()
+}
+
+priv fn chunks(fd: std.os.Fd, mut data: std.bytes.Bytes) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let body = std.bytes.Bytes.new()
+    let overhead: u64 = 0
+    loop {
+        let line = read_until(fd, mut data, "\r\n", 1024)?
+        overhead += line.len() + 4
+        let size = std.num.parse_u64_radix(line.split(";")[0], 16) catch { _ => fail std.Malformed { at: 0 } }
+        if size > BODY_LIMIT - body.len() || overhead > BODY_LIMIT { fail std.Malformed { at: 0 } }
+        if size == 0 {
+            let left: u64 = 16384
+            loop {
+                let trailer = read_until(fd, mut data, "\r\n", left)?
+                if trailer == "" { return body.to_str()? }
+                left -= trailer.len() + 2
+            }
+        }
+        fill(fd, mut data, size + 2)?
+        if data.view_of()[size] != 13 || data.view_of()[size+1] != 10 { fail std.Malformed { at: size } }
+        body.push_bytes(data.view_of()[..size])
+        data.consume(size + 2)
+    }
+}
+
+pub fn read_response(fd: std.os.Fd) -> Response needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let data = std.bytes.Bytes.new()
+    let h = read_headers(fd, mut data)?
+    let status = http_status(h)?
+    if status < 200 { fail std.Malformed { at: 0 } }
+    if status == 204 || status == 304 { return empty(status) }
+    if h.fields.get_view("transfer-encoding") is .Some(te) {
+        if !std.text.eq_ignore_ascii_case(te, "chunked") || h.fields.contains("content-length") { fail std.Malformed { at: 0 } }
+        return Response { status, body: chunks(fd, mut data)? }
+    }
+    if h.fields.get_view("content-length") is .Some(length) {
+        let size = std.num.parse_u64(length) catch { _ => fail std.Malformed { at: 0 } }
+        if size > BODY_LIMIT { fail std.Malformed { at: 0 } }
+        fill(fd, mut data, size)?
+        return Response { status, body: data.to_str_range(0, size)? }
+    }
+    while std.sys.Net.recv_upto(fd, mut data, BODY_LIMIT + 1 - data.len())? > 0 {
+        if data.len() > BODY_LIMIT { fail std.Malformed { at: BODY_LIMIT } }
+    }
+    Response { status, body: data.to_str()? }
+}
+
+pub fn Response.json(r: Response) -> std.json.Value fails { std.Malformed } {
+    std.json.Value.parse(r.body) catch { _ => fail std.Malformed { at: 0 } }
+}
+
+/// Pass an unescaped path and an optional attribute (empty for the subtree).
+pub fn query(addr: std.sys.SocketAddr, path: str, attribute: str) -> Response needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    if !path.starts_with("/") { fail std.Malformed { at: 0 } }
+    let target = ""
+    std.enc.push_percent(mut target, path, .Path)
+    if attribute != "" {
+        target.push("?")
+        std.enc.push_percent(mut target, attribute, .Component)
+    }
+    let fd = std.sys.Net.connect(addr, .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, "GET $target HTTP/1.1\r\nHost: ${addr.text()}\r\nAccept: application/json\r\nConnection: close\r\n\r\n")?
+    read_response(fd)?
+}

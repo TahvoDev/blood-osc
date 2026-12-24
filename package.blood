@@ -1,0 +1,4 @@
+Package {
+    name: "osc"
+    version: "0.1.0"
+}

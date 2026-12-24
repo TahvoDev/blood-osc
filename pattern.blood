@@ -1,0 +1,105 @@
+namespace osc
+
+priv fn in_class(chars: [u8], b: u8) -> bool {
+    let neg = chars.len() > 0 && chars[0] == '!'
+    let i: u64 = if neg { 1 } else { 0 }
+    while i < chars.len() {
+        if i + 2 < chars.len() && chars[i + 1] == '-' {
+            if chars[i] <= b && b <= chars[i + 2] { return !neg }
+            i += 3
+        } else {
+            if chars[i] == b { return !neg }
+            i += 1
+        }
+    }
+    neg
+}
+
+/// Track reachable byte offsets after each token to avoid exponential backtracking.
+pub fn matches(pattern: str, path: str) -> bool {
+    if !valid_address(pattern) || !path.starts_with("/") { return false }
+    match_bytes(pattern, path)
+}
+
+priv fn match_bytes(p: [u8], s: [u8]) -> bool {
+    let active: Vec<bool> = [true]
+    for _ in 0..s.len() { active.push(false) }
+    let i: u64 = 0
+    while i < p.len() {
+        let token = p[i]
+        i += 1
+        if token == '*' {
+            for j in 0..s.len() {
+                if active[j] && s[j] != '/' { active[j + 1] = true }
+            }
+            continue
+        }
+        let deep = token == '/' && i < p.len() && p[i] == '/'
+        if deep { i += 1 }
+        let start = i
+        if token == '[' || token == '{' {
+            let close: u8 = if token == '[' { ']' } else { '}' }
+            i = p.find_byte(i, p.len(), close)
+            if i == p.len() || i == start { return false }
+            i += 1
+        }
+        let next: Vec<bool> = []
+        for _ in 0..=s.len() { next.push(false) }
+        let scanning = false
+        for j in 0..s.len() {
+            if deep {
+                scanning = scanning || (active[j] && s[j] == '/')
+                next[j + 1] = scanning && s[j] == '/'
+            } else if active[j] {
+                match token {
+                    '?' => next[j + 1] = s[j] != '/',
+                    '[' => next[j + 1] = s[j] != '/' && in_class(p[start..i - 1], s[j]),
+                    '{' => {
+                        let k = start
+                        while k < i - 1 {
+                            let end = p.find_byte(k, i - 1, ',')
+                            if end > k && s[j..].starts_with(p[k..end]) {
+                                next[j + end - k] = true
+                            }
+                            k = end + 1
+                        }
+                    },
+                    _ => next[j + 1] = token == s[j],
+                }
+            }
+        }
+        active = move next
+    }
+    active[s.len()]
+}
+
+/// Check OSC address syntax before accepting it on either side of the codec.
+priv fn valid_address(path: str) -> bool {
+    if !path.starts_with("/") { return false }
+    let close: u8 = 0
+    let start: u64 = 0
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        if c <= 32 || c == 127 || c == '#' { return false }
+        match c {
+            '[' | '{' => {
+                if close != 0 { return false }
+                close = if c == '[' { ']' } else { '}' }
+                start = i + 1
+            },
+            ']' | '}' => {
+                if close != c || i == start { return false }
+                close = 0
+            },
+            ',' => {
+                if close != '}' || i == start { return false }
+                start = i + 1
+            },
+            '/' => {
+                if close != 0 { return false }
+            },
+            _ => (),
+        }
+    }
+    close == 0
+}

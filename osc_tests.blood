@@ -1,0 +1,143 @@
+namespace osc
+
+test "interop with python-osc" {
+    provide { std.sys.Host } {
+        let wire = std.sys.Fs.read("tests/python.osc")?
+        let expected = Packet.Bundle(1, [
+            Packet.Message("/mix/1", [
+                Arg.Int(-42), Arg.Float(0.5), Arg.Text("café"), Arg.Blob([192, 219, 0]),
+                Arg.Long(-5000000000), Arg.Double(-1.25), Arg.True, Arg.False, Arg.Nil,
+                Arg.Color(0xff008080), Arg.Midi(0x01903c7f), Arg.Array([Arg.Int(7), Arg.Text("ok")])
+            ]),
+            Packet.Bundle(1, [Packet.Message("/ping", [])])
+        ])
+        assert decode(wire)? == expected
+        let encoded = encode(expected)?
+        assert encoded == wire
+        std.sys.Fs.write(".blood/blood.osc", encoded)?
+    }
+}
+
+test "extended tags and slip" {
+    let p = Packet.Message("/cue", [Arg.Time(123), Arg.Impulse, Arg.Char(65), Arg.Symbol("x"), Arg.Blob([192, 219])])
+    let wire = encode(p)?
+    assert decode(wire)? == p
+    assert unframe(frame(wire))? == wire
+    assert (try unframe([192, 219, 0, 192])).is_err()
+}
+
+test "reject malformed frames" {
+    assert (try decode([])).is_err()
+    assert (try decode(b"/a\0\0,i\0\0")).is_err()
+    assert (try decode(b"/a\0x,\0\0\0")).is_err()
+    assert (try decode(b"/a\0\0,[\0\0")).is_err()
+    assert (try decode(b"/a\0\0,z\0\0")).is_err()
+    assert (try decode(b"/a\0\0,\0\0\0xxxx")).is_err()
+    assert (try encode(Packet.Message("bad", []))).is_err()
+}
+
+test "patterns" {
+    assert matches("//gain", "/gain")
+    assert matches("/mix//gain", "/mix/a/b/gain")
+    assert matches("/{mix,aux}/[1-4]/?a*", "/aux/2/gain")
+    assert !matches("/*/gain", "/mix/a/gain")
+    assert !matches("/[!a]", "/a")
+}
+
+test "query tree and attributes" {
+    let tree = Tree.new("Studio", 9000)
+    tree.add("/mix/gain", "f", 3)?
+    tree.set("/mix/gain", "VALUE", "[0.5]")?
+    tree.add("/go", "", 2)?
+    let root = tree.get("/")
+    assert std.json.Cursor.new(root.body).field("CONTENTS")?.field("mix")?.field("CONTENTS")?.field("gain")?.field("TYPE")?.as_str()? == "f"
+    assert tree.get("/mix/gain?VALUE").body == "{\"VALUE\":[0.5]}"
+    assert tree.get("/go?VALUE").status == 204
+    assert tree.get("/missing").status == 404
+    assert tree.get("/mix?BAD").status == 400
+    let host = tree.get("/ignored?HOST_INFO")
+    assert std.json.Cursor.new(host.body).field("OSC_PORT")?.as_u64()? == 9000
+}
+
+test "UDP loopback" {
+    provide { std.sys.Host } {
+        let socket = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move socket)
+        let dest = std.sys.SocketAddr.localhost(std.sys.Net.local_port(socket)?)
+        let packet = Packet.Message("/ping", [Arg.True])
+        assert send_to(socket, dest, packet)? == 12
+        let got = receive(socket)?
+        assert got.packet == packet
+        assert got.sender == dest
+    }
+}
+
+test "query HTTP and encoding" {
+    let tree = Tree.new("Studio", 9000)
+    tree.add("/mix/left", "f", 3)?
+    tree.set("/mix/left", "RANGE", "[{\"MIN\":0,\"MAX\":1}]")?
+    assert tree.get("/mix?TYPE").body == "{}"
+    assert tree.get("/mix/%6ceft?TYPE#skip").body == "{\"TYPE\":\"f\"}"
+    assert tree.get("/mix/%zz").status == 400
+    assert tree.get("/mix/left?VALUE").body == "{}"
+    assert tree.get("/mix/left?RANGE").body.contains("MIN")
+    assert (try tree.set("/mix/left", "VALUE", "[")).is_err()
+    assert (try tree.add("/bad", "[", 3)).is_err()
+    let response = tree.http("GET /mix/left?TYPE HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    assert response.starts_with("HTTP/1.1 200 OK\r\n")
+    assert response.contains("Content-Type: application/json\r\n")
+    assert response.ends_with("\r\n\r\n{\"TYPE\":\"f\"}")
+}
+
+test "query TCP loopback" {
+    provide { std.sys.Host } {
+        let tree = Tree.new("Studio", 9000)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let addr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
+        let client = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move client)
+        std.sys.Net.send(client, "GET /?HOST_INFO HTTP/1.1\r\nHost: localhost\r\n\r\n")?
+        tree.serve_one(listener)?
+        let data = std.bytes.Bytes.new()
+        while std.sys.Net.recv(client, mut data)? > 0 {}
+        let response = data.to_str()?
+        assert response.starts_with("HTTP/1.1 200 OK")
+        let body = response.split("\r\n\r\n")
+        assert std.json.Cursor.new(body[1]).field("EXTENSIONS")?.field("VALUE")?.as_bool()?
+    }
+}
+
+test "re-registering clears obsolete metadata" {
+    let tree = Tree.new("Studio", 9000)
+    tree.add("/gain", "f", 3)?
+    tree.set("/gain", "VALUE", "[1]")?
+    tree.add("/gain", "s", 1)?
+    assert tree.get("/gain?VALUE").body == "{}"
+}
+
+test "reject every truncated prefix and invalid lengths" {
+    let p = Packet.Message("/long", [Arg.Time(123), Arg.Text("hello"), Arg.Blob([1, 2, 3, 4, 5])])
+    let wire = encode(p)?
+    for i in 0..wire.len() { assert (try decode(wire[..i])).is_err() }
+    assert (try decode(b"/x\0\0,b\0\0\xff\xff\xff\xff")).is_err()
+    assert (try decode(b"#bundle\0abcdefgh\0\0\0\0")).is_err()
+    assert (try decode(b"#bundle\0abcdefgh\0\0\0\x08/x\0\0")).is_err()
+    assert (try encode(Packet.Message("/x", [Arg.Text("a\0b")]))).is_err()
+}
+
+test "reject illegal address bytes and malformed pattern groups" {
+    assert (try encode(Packet.Message("/bad path", []))).is_err()
+    assert (try decode(b"/a#\0,\0\0\0")).is_err()
+    assert (try encode(Packet.Message("/[abc", []))).is_err()
+    assert (try encode(Packet.Message("/{a,b", []))).is_err()
+    assert (try encode(Packet.Message("/a,b", []))).is_err()
+    assert (try encode(Packet.Message("/mix//{gain,pan}", []))).is_ok()
+}
+
+test "OSC 1.1 required tags in wire order" {
+    let wire = b"/go\0,TFNIt\0\0\x01\x02\x03\x04\x05\x06\x07\x08"
+    let packet = Packet.Message("/go", [Arg.True, Arg.False, Arg.Nil, Arg.Impulse, Arg.Time(0x0102030405060708)])
+    assert decode(wire)? == packet
+    assert std.bytes.cmp(encode(packet)?, wire) == .Equal
+}

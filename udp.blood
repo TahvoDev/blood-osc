@@ -1,0 +1,14 @@
+namespace osc
+
+pub struct Datagram { pub packet: Packet, pub sender: std.sys.SocketAddr }
+
+pub fn send_to(socket: std.os.Fd, dest: std.sys.SocketAddr, packet: Packet) -> u64 needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let data = encode(packet)?
+    std.sys.Net.send_to(socket, dest, data)?
+}
+
+pub fn receive(socket: std.os.Fd) -> Datagram needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let data = std.bytes.Bytes.new()
+    let info = std.sys.Net.recv_from(socket, mut data, 65535)?
+    Datagram { packet: decode(data)?, sender: info.addr }
+}
