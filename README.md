@@ -1,4 +1,4 @@
-# blood-osc
+# ![blood-osc — Open Sound Control](docs/banner.jpg)
 
 Open Sound Control for [Blood](https://blood-lang.org/), with a binary codec, UDP I/O, SLIP stream framing, address pattern matching, native IPv4 service discovery, OSCQuery HTTP client and server support, and WebSocket subscriptions. Tested on Linux x86-64 with Blood 0.0.21.
 
@@ -30,6 +30,8 @@ pub fn send_gain() needs { std.sys.Net } fails { std.sys.IoError, std.Malformed 
 Call from a `provide { std.sys.Host }` block. Bind a listening socket with `std.sys.bind_udp` and call `osc.receive(socket)?` to get a datagram with `packet` and `sender` fields. See the [loopback echo program](tests/live/main.blood.in).
 
 For other transports, `osc.encode(packet)?` returns a byte vector and `osc.decode(bytes)?` parses one complete packet. Invalid packets fail with `std.Malformed`. The codec checks lengths, alignment, zero padding, address syntax, type tags and trailing bytes. It allows up to 32 nested bundle levels and 32 array levels. Strings accept UTF-8 without embedded NUL.
+
+For untrusted data, use `osc.decode_limited(bytes, limit)?` alongside a byte limit. It charges one unit per packet plus one per type tag byte after the comma, including both array delimiters. This bounds the number of decoded values even when tags carry no payload. The budget is shared across all children of a bundle.
 
 - `Packet.Message(address, args)` carries a vector of `Arg` values.
 - `Packet.Bundle(time, packets)` preserves order and nesting. Time is a raw unsigned 64-bit NTP timetag. Use `1` for immediate delivery. The application schedules execution.
@@ -153,7 +155,13 @@ ws.close(fd)?
 
 On the server, call `tree.websocket_port(port)` to advertise LISTEN and WS_PORT in HOST_INFO. Zero disables advertising. Run a dedicated WebSocket listener alongside the existing HTTP listener. After accepting a peer, upgrade it with `osc.WebSocket.server(peer)?`. Pass incoming text events to `ws.command(tree, text)?` to apply LISTEN and IGNORE. Only registered readable methods can be subscribed to, and paths match exactly.
 
-When a value changes, update the tree and call `ws.publish(peer, tree, "/mix/gain", [osc.Arg.Float(0.5)])?` for each connection. It returns true when it sent a binary OSC message. The application schedules command reads and updates. The library handles fragmentation, ping/pong and close frames and limits each incoming message to 8 MiB. Discard connection state on errors or disconnects. Reconnect and resubscribe to resume streaming.
+When a value changes, update the tree and call `ws.publish(peer, tree, "/mix/gain", [osc.Arg.Float(0.5)])?` for each connection. It returns true when it sent a binary OSC message. The application schedules command reads and updates. The library handles fragmentation, ping/pong and close frames and limits each incoming message to 8 MiB. Binary messages also have a shared decoding budget of 65,536 units as described above. Discard connection state on errors or disconnects. Reconnect and resubscribe to resume streaming.
+
+## Performance
+
+![Codec throughput for a mixed OSC message](docs/throughput.svg)
+
+Single-core encode and decode of `/mix` with an integer, float and string. Blood builds owned packets, liblo allocates messages and oscpack uses a stack buffer and views. These numbers exclude networking. See the [test results and reproduction steps](docs/verification.md) for UDP latency, loss, memory and parser coverage.
 
 ## Verification
 
@@ -176,6 +184,8 @@ python -m venv .venv
 The [fixture test](tests/interop.py) rebuilds a nested packet with python-osc, checks Blood's decoded values, then parses an independently constructed Blood packet with python-osc and compares the bytes. The [live test](tests/live.py) exchanges 129 UDP packets over loopback using a temporary consumer package. Use `--local` to test the checkout or omit it to fetch the published `v0.1.0` release. CI runs both.
 
 CI also runs the [discovery test](tests/discovery.py). This optional local test builds the local package, briefly advertises a test service via Avahi and uses loopback HTTP and WebSocket servers. With avahi-daemon running and avahi-publish-service installed, run `.venv/bin/python -m pip install websockets==17.4` followed by `.venv/bin/python tests/discovery.py`.
+
+For longer checks, `tests/run_fuzz.sh` runs the seeded parser fuzz suite (2,000,000 inputs per parser by default), and `python tests/campaign.py tests/expansion.blood.in` exercises the bounded WebSocket expansion path. See [docs/verification.md](docs/verification.md) for the recorded results, including sustained UDP stress and the liblo/oscpack codec comparison.
 
 Protocol references include the [OSC 1.0 specification](https://opensoundcontrol.stanford.edu/spec-1_0.html), [OSC 1.1 paper and notes](https://opensoundcontrol.stanford.edu/spec-1_1.html) and [Vidvox OSCQuery proposal](https://github.com/Vidvox/OSCQueryProposal).
 
